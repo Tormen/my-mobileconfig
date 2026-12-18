@@ -1,0 +1,117 @@
+#!/bin/dash
+# Build an iOS configuration profile (.mobileconfig) holding every Wi-Fi
+# network this Mac remembers, with its password, for AirDrop to an iPhone.
+# The profile holds the passwords in PLAIN TEXT: trash it once installed.
+
+usage() {
+  cat <<_EOF
+usage: wifi-profile.sh [-i <IFACE>] [-o <FILE>] [-h]
+
+  -i <IFACE>  Wi-Fi interface (default: found via networksetup)
+  -o <FILE>   output profile (default: a new private temp directory)
+
+Reads each password with 'security' -- macOS asks once per network (an
+admin password for System-keychain entries; "Always Allow" saves clicks).
+Networks without a readable password (open, 802.1X) are skipped and listed.
+_EOF
+}
+
+err() { _c=$1; shift; echo "ERROR $_c: $*" 1>&2; exit 1; }
+
+IFACE=""; OUT=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -i) [ $# -ge 2 ] || err 00001 "-i needs an interface"; IFACE=$2; shift 2 ;;
+    -o) [ $# -ge 2 ] || err 00002 "-o needs a file"; OUT=$2; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage 1>&2; err 00003 "unknown argument '$1'" ;;
+  esac
+done
+
+umask 077   # the profile holds passwords: owner-only from the first byte
+
+if [ -z "$IFACE" ]; then
+  IFACE=$(networksetup -listallhardwareports |
+          awk '/^Hardware Port: (Wi-Fi|AirPort)$/ { f = 1; next } f && /^Device:/ { print $2; exit }')
+  [ -n "$IFACE" ] || err 00004 "no Wi-Fi interface found -- pass -i <IFACE>"
+fi
+if [ -z "$OUT" ]; then
+  _d=$(mktemp -d "${TMPDIR:-/tmp}/wifi-profile.XXXXXX") || err 00005 "mktemp -d failed"
+  OUT=$_d/wifi-networks.mobileconfig
+fi
+[ -e "$OUT" ] && err 00006 "'$OUT' exists -- refusing to overwrite"
+
+TMP=$OUT.part
+trap 'rm -f "$TMP"; echo "wifi-profile.sh: interrupted -- no profile written" 1>&2; exit 130' INT TERM
+
+SSIDS=$(networksetup -listpreferredwirelessnetworks "$IFACE") ||
+  err 00007 "networksetup failed for interface '$IFACE'"
+
+xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
+                               -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"; }
+
+lookup() {   # password of SSID $1 on stdout; login keychain first, then System
+  security find-generic-password -D "AirPort network password" -a "$1" -w 2>/dev/null ||
+  security find-generic-password -D "AirPort network password" -a "$1" -w \
+           /Library/Keychains/System.keychain 2>/dev/null
+}
+
+n=0; total=0; skipped=""
+{
+  cat <<_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+_EOF
+  while IFS= read -r line; do
+    case $line in "Preferred networks on"*|"") continue ;; esac
+    ssid=${line#"${line%%[! 	]*}"}   # strip the leading tab
+    total=$((total + 1))
+    if ! pw=$(lookup "$ssid") || [ -z "$pw" ]; then
+      skipped="$skipped    > $ssid
+"
+      continue
+    fi
+    n=$((n + 1))
+    cat <<_EOF
+    <dict>
+      <key>PayloadType</key><string>com.apple.wifi.managed</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>local.wifi-import.$n</string>
+      <key>PayloadUUID</key><string>$(uuidgen)</string>
+      <key>PayloadDisplayName</key><string>Wi-Fi $(xml "$ssid")</string>
+      <key>SSID_STR</key><string>$(xml "$ssid")</string>
+      <key>Password</key><string>$(xml "$pw")</string>
+      <key>EncryptionType</key><string>Any</string>
+      <key>AutoJoin</key><true/>
+      <key>HIDDEN_NETWORK</key><false/>
+    </dict>
+_EOF
+  done <<_EOF
+$SSIDS
+_EOF
+  cat <<_EOF
+  </array>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>local.wifi-import</string>
+  <key>PayloadUUID</key><string>$(uuidgen)</string>
+  <key>PayloadDisplayName</key><string>Wi-Fi networks from $(xml "$(scutil --get ComputerName 2>/dev/null || hostname)")</string>
+  <key>PayloadRemovalDisallowed</key><false/>
+</dict>
+</plist>
+_EOF
+} > "$TMP" || err 00008 "could not write '$TMP'"   # a { } group: no subshell, counters survive
+
+if [ -n "$skipped" ]; then
+  echo " >>> skipped (no readable password -- open or 802.1X network, or prompt denied):"
+  printf '%s' "$skipped"
+fi
+
+plutil -lint -s "$TMP" || { rm -f "$TMP"; err 00009 "generated profile is not a valid plist"; }
+mv "$TMP" "$OUT" || err 00010 "could not move profile to '$OUT'"
+echo " >>> $n of $total networks written to $OUT [plutil ok]"
+echo "    > AirDrop it to the iPhone, install it, then: trash \"$OUT\""
