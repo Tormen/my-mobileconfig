@@ -1,117 +1,1756 @@
+#!/usr/bin/env -S python3 -I -S -B
+"""my-mobileconfig -- an Apple configuration profile from this Mac.
+
+`list` shows what this Mac could put into a .mobileconfig for an iPhone or iPad:
+its remembered Wi-Fi networks, and the main user's Apple Mail accounts (as
+my-mail lists them), CardDAV and CalDAV accounts. `build` writes the profile;
+this version writes the Wi-Fi networks, the accounts' payloads follow.
+Stdlib only: -I keeps PYTHONPATH and the user's site out, -S skips site.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shlex
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Literal, NoReturn, cast
+
+NAME: Final = "my-mobileconfig"
+VERSION: Final = "0.1"
+SCRIPT_COMMIT = ""
+CONFIG_ENV: Final = "MY_MOBILECONFIG_CONFIG"
+MY_MAIL: Final = "my-mail (https://github.com/Tormen/my-mail, not public yet)"
+ACCOUNTS_DB: Final = "Library/Accounts/Accounts4.sqlite"
+SYSTEM_KEYCHAIN: Final = "/Library/Keychains/System.keychain"
+
+# The seams the tests plant through (test_plant); read at call time, never Final.
+site_conf = "/LINKS/default/site.conf"      # the one site path this tool knows
+tools = {"networksetup": "/usr/sbin/networksetup", "security": "/usr/bin/security",
+         "plutil": "/usr/bin/plutil", "scutil": "/usr/sbin/scutil"}
+log_dir = [""]                              # the trace's folder, once the site is read
+
+
+def at_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+# ---------------------------------------------------------------------------
+# failure
+
+class Err(Exception):
+    """The tool's one failure; its code names the line that raised it."""
+
+    def __init__(self, code: str, msg: str, exit_code: int = 1) -> None:
+        super().__init__(msg)
+        self.code = code
+        self.msg = msg
+        self.exit_code = exit_code
+
+
+def err(code: str, msg: str, exit_code: int = 1) -> NoReturn:
+    raise Err(code, msg, exit_code)
+
+
+# What the run is doing right now -- said when it is interrupted (Ctrl-C).
+PHASE = ["starting"]
+
+
+# ---------------------------------------------------------------------------
+# output: the result on stdout; -Q drops the progress lines, -D adds the commands; errors on stderr
+
+@dataclass
+class Out:
+    quiet: bool = False
+    dbg: bool = False
+
+
+OUT = Out()
+
+
+def out(line: str) -> None:
+    sys.stdout.write(line + "\n")
+
+
+def info(line: str) -> None:
+    if not OUT.quiet:
+        out(line)
+
+
+def warn(line: str) -> None:
+    sys.stderr.write(f" ! >>> {line}\n")
+
+
+def dbg(line: str) -> None:
+    if OUT.dbg:
+        sys.stderr.write(f" ~~~ {line}\n")
+
+
+def run(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    """The one seam for subprocesses. What a child prints is never logged: a password comes back on stdout."""
+    dbg(shlex.join(cmd))
+    try:
+        return subprocess.run(list(cmd), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    except OSError as e:
+        err("001", f"cannot run {cmd[0]}: {e.strerror}")
+
+
+# ---------------------------------------------------------------------------
+# the config: plain KEY="value" lines, read and never run
+
+DEFAULT_CONFIG: Final = """\
+## my-mobileconfig.conf -- an Apple configuration profile from this Mac (my-mobileconfig --help).
+## Plain KEY="value" lines, read and never run. A key left out keeps its default; the LOCAL
+## file (the site's CONFIG_LOCAL_DIR) is read last and wins.
+
+## the profile's identifier; each payload's is <ID_PREFIX>.<kind>.<name>. Every build carries
+## it, so installing a new profile replaces the one installed before
+ID_PREFIX="local.my-mobileconfig"
+
+## Wi-Fi networks never listed nor exported, ';'-separated
+SKIP_SSIDS=""
+"""
+
+ASSIGN: Final = re.compile(r'^[ \t]*([A-Za-z_][A-Za-z0-9_]*)="([^"$`]*)"[ \t]*$', re.M)
+
+
+def parse_assignments(path: str, text: str, why: str) -> dict[str, str]:
+    """TEXT's KEY="value" lines; anything but a blank line or a comment is an error naming its line."""
+    kv: dict[str, str] = {}
+    pos = 0
+    for m in ASSIGN.finditer(text):
+        stray(path, text, pos, m.start(), why)
+        kv[m.group(1)] = m.group(2)
+        pos = m.end()
+    stray(path, text, pos, len(text), why)
+    return kv
+
+
+def stray(path: str, text: str, a: int, b: int, why: str) -> None:
+    for i, line in enumerate(text[a:b].split("\n")):
+        if line.strip() and not line.lstrip().startswith("#"):
+            err("002", f'{path}:{text.count(chr(10), 0, a) + 1 + i}: not a KEY="value" line -- {why}')
+
+
+@dataclass(frozen=True)
+class Site:
+    """What the site file says; not there: the neutral values."""
+    search: str = ""                # CONFIG_SEARCH_DIR
+    local: str = ""                 # CONFIG_LOCAL_DIR
+    logs: str = ""                  # LOG_BASE_DIR
+    home: str = ""                  # MY_HOME: the machine's main user's home
+
+
+def read_site() -> Site:
+    """The site file, read and never run. Not there: the neutral values. There but unreadable -- a link to
+    nothing, a folder it cannot search -- an error: the neutral values would quietly read another user's
+    accounts than every other tool of the site."""
+    path = site_conf
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            err("011", f"cannot read {path} (a link to nothing) -- the site's directories and main user")
+        return Site()
+    except OSError as e:
+        err("011", f"cannot read {path} ({e.strerror}) -- the site's directories and main user")
+    dbg(f"read {path}")
+    kv = parse_assignments(path, text, "the site file is read the same by every tool, never run")
+    return Site(kv.get("CONFIG_SEARCH_DIR", ""), kv.get("CONFIG_LOCAL_DIR", ""), kv.get("LOG_BASE_DIR", ""),
+                kv.get("MY_HOME", "").strip())
+
+
+@dataclass(frozen=True)
+class Conf:
+    id_prefix: str
+    skip_ssids: frozenset[str]
+    home: str                       # whose accounts: the site's MY_HOME, else $HOME
+    files: tuple[str, ...]          # the config files read, in order
+
+
+def config_files(site: Site) -> list[str]:
+    """$MY_MOBILECONFIG_CONFIG alone; else the site's GLOBAL file, the first of the search, the LOCAL file
+    (unless it is one of those) -- in that order, so a later key wins."""
+    env = os.environ.get(CONFIG_ENV, "")
+    if env:
+        if not os.path.isfile(env):
+            err("012", f"config file '{env}' is not there (${CONFIG_ENV})")
+        return [env]
+    near = site.search
+    files = [f"{near}/{NAME}.conf.GLOBAL"] if near and os.path.isfile(f"{near}/{NAME}.conf.GLOBAL") else []
+    search = ([f"{near}/{NAME}.conf", f"{near}/{NAME}"] if near else []) + [
+        os.path.expanduser(f"~/.{NAME}.conf"), f"/etc/{NAME}.conf", f"/usr/local/etc/{NAME}.conf"]
+    files += [p for p in search if os.path.isfile(p)][:1]
+    local = f"{site.local}/{NAME}.conf" if site.local else ""
+    if local and os.path.isfile(local) and os.path.realpath(local) not in {os.path.realpath(f) for f in files}:
+        files.append(local)
+    return files
+
+
+def read_conf(config: str) -> Conf:
+    """The defaults, then each config file (CONFIG: --config's FILE, which replaces the search)."""
+    site = read_site()
+    if site.logs:
+        log_dir[0] = os.path.join(site.logs, os.environ.get("USER", ""))
+    files = [config] if config else config_files(site)
+    kv = parse_assignments("the defaults", DEFAULT_CONFIG, "the tool's own")
+    for f in files:
+        try:
+            with open(f) as fh:
+                text = fh.read()
+        except OSError as e:
+            err("013", f"cannot read the config '{f}' ({e.strerror})")
+        dbg(f"read {f}")
+        got = parse_assignments(f, text, "the config is read, never run")
+        for k in got:
+            if k not in kv:
+                err("014", f"{f}: no key {k} -- the keys are {', '.join(kv)}")
+        kv.update(got)
+    return Conf(id_prefix=kv["ID_PREFIX"].strip() or "local.my-mobileconfig",
+                skip_ssids=frozenset(s.strip() for s in kv["SKIP_SSIDS"].split(";") if s.strip()),
+                home=site.home or os.path.expanduser("~"), files=tuple(files))
+
+
+def create_config(target: str) -> int:
+    """--create-config [FILE]: the defaults on stdout, or into FILE (never over one)."""
+    if not target:
+        sys.stdout.write(DEFAULT_CONFIG)
+        return 0
+    if os.path.lexists(target):
+        err("015", f"'{target}' exists -- not overwritten; remove it first, or write elsewhere")
+    tmp = f"{target}.{NAME}-{os.getpid()}"
+    try:
+        with open(tmp, "w") as fh:
+            fh.write(DEFAULT_CONFIG)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    except OSError as e:
+        err("016", f"cannot write '{target}': {e.strerror}")
+    out(f"{NAME}: the default config written to {target}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# the items: what a profile can hold
+
+@dataclass(frozen=True)
+class Wifi:
+    """A remembered network; its password is read only in build."""
+    ssid: str
+
+
+@dataclass(frozen=True)
+class Smtp:
+    """One outgoing server; `identity` the address it sends as (IdentityEmailAddress, missing on some)."""
+    host: str
+    port: int | None
+    ssl: bool | None
+    ssl_direct: bool | None
+    auth: str | None
+    user: str | None
+    identity: str | None
+
+
+@dataclass(frozen=True)
+class Mail:
+    """An Apple Mail account. `smtp[0]` is the server its IMAP account names (SendingAccountIdentifier);
+    `user` its incoming server's user name, never assumed to be the address."""
+    address: str
+    full_name: str | None
+    imap_host: str
+    imap_port: int | None
+    imap_ssl: bool | None
+    imap_ssl_direct: bool | None
+    imap_auth: str | None
+    user: str | None
+    aliases: tuple[str, ...]
+    smtp: tuple[Smtp, ...]
+
+    def __post_init__(self) -> None:
+        assert self.smtp, f"a Mail without an SMTP server: {self.address}"
+
+
+DavKind = Literal["carddav", "caldav"]
+
+
+@dataclass(frozen=True)
+class Dav:
+    """A CardDAV or CalDAV account of the main user's, with no parent account."""
+    kind: DavKind
+    host: str
+    port: int | None
+    ssl: bool | None
+    user: str
+    principal_url: str | None
+
+
+Item = Wifi | Mail | Dav
+KINDS: Final = ("wifi", "mail", "carddav", "caldav")
+
+
+def selector(i: Item) -> str:
+    """The one place that spells a selector: wifi:<SSID>, mail:<address>, carddav:<user>, caldav:<user>."""
+    if isinstance(i, Wifi):
+        return f"wifi:{i.ssid}"
+    if isinstance(i, Mail):
+        return f"mail:{i.address}"
+    return f"{i.kind}:{i.user}"
+
+
+def kind_of(i: Item) -> str:
+    return selector(i).split(":", 1)[0]
+
+
+def buildable(i: Item) -> bool:
+    """What this version writes: Wi-Fi. The accounts' payload keys are confirmed against Apple's reference first."""
+    return isinstance(i, Wifi)
+
+
+@dataclass(frozen=True)
+class Found:
+    """What a reader found, and one line for each thing it left out (with why)."""
+    items: tuple[Item, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# reading this Mac
+
+def wifi_interface() -> str:
+    """The Wi-Fi interface networksetup names; empty: none."""
+    p = run([tools["networksetup"], "-listallhardwareports"])
+    lines = p.stdout.splitlines()
+    for k, line in enumerate(lines):
+        if re.fullmatch(r"Hardware Port: (Wi-Fi|AirPort)", line.strip()):
+            for nxt in lines[k + 1:k + 3]:
+                if nxt.startswith("Device:"):
+                    return nxt.split(":", 1)[1].strip()
+    return ""
+
+
+def read_wifi(iface: str, skip: frozenset[str]) -> tuple[str, Found]:
+    """This Mac's remembered networks, in networksetup's order, without SKIP. Gives the interface used, then
+    the networks; no interface named and none found: no network, said."""
+    iface = iface or wifi_interface()
+    if not iface:
+        return "", Found(notes=("wifi: no Wi-Fi interface (networksetup lists none) -- --interface names one",))
+    p = run([tools["networksetup"], "-listpreferredwirelessnetworks", iface])
+    if p.returncode != 0 or p.stdout.startswith("Error"):
+        err("020", f"networksetup failed for interface '{iface}' [rc {p.returncode}]: "
+                   f"{(p.stdout + p.stderr).strip().splitlines()[:1]} -- --interface names the Wi-Fi one")
+    ssids = [ln.lstrip(" \t") for ln in p.stdout.splitlines()
+             if ln.strip() and not ln.startswith("Preferred networks on")]
+    left = [s for s in ssids if s in skip]
+    notes = (f"not listed: {', '.join(left)} (SKIP_SSIDS)",) if left else ()
+    return iface, Found(tuple(Wifi(s) for s in dict.fromkeys(ssids) if s not in skip), notes)
+
+
+def parse_mail(text: str) -> Found:
+    """my-mail apple-mail --json's list as Mail records, parsed once, here. An account with no incoming
+    server, no address or no SMTP server is no Mail: left out and named. An alias goes in only when its
+    entry and its address are both enabled."""
+    try:
+        raw: object = json.loads(text)
+    except ValueError as e:
+        err("021", f"my-mail apple-mail --json gave no JSON ({e}) -- {MY_MAIL} v0.33 or later")
+    if not isinstance(raw, list):
+        err("021", f"my-mail apple-mail --json gave no list -- {MY_MAIL} v0.33 or later")
+    mails: list[Item] = []
+    notes: list[str] = []
+    for acc in cast(list[object], raw):
+        if not isinstance(acc, dict):
+            err("021", f"my-mail apple-mail --json: an account that is no object -- {MY_MAIL} v0.33 or later")
+        a = cast(dict[str, object], acc)
+        name = text_or(a.get("address")) or text_or(a.get("description")) or text_or(a.get("uuid")) or "?"
+        imap = a.get("imap")
+        if not isinstance(imap, dict):
+            notes.append(f"mail: {name} left out ({text_or(a.get('type')) or 'no IMAP'}: no incoming server)")
+            continue
+        im = cast(dict[str, object], imap)
+        address, host = text_or(a.get("address")), text_or(im.get("host"))
+        smtp = tuple(s for s in (parse_smtp(x) for x in list_of(a.get("smtp"))) if s is not None)
+        why = "no address" if not address else "no incoming server's host" if not host else \
+            "no SMTP server" if not smtp else ""
+        if why or not address or not host:
+            notes.append(f"mail: {name} left out ({why})")
+            continue
+        aliases: list[str] = []
+        for al in list_of(a.get("aliases")):
+            if isinstance(al, dict):
+                d = cast(dict[str, object], al)
+                ad = text_or(d.get("address"))
+                if ad and ad != address and d.get("enabled") is True and d.get("address_enabled") is True:
+                    aliases.append(ad)
+        mails.append(Mail(address, text_or(a.get("full_name")), host, int_or(im.get("port")),
+                          bool_or(im.get("ssl")), bool_or(im.get("ssl_direct")), text_or(im.get("auth")),
+                          text_or(a.get("user")), tuple(dict.fromkeys(aliases)), smtp))
+    return Found(tuple(mails), tuple(notes))
+
+
+def parse_smtp(x: object) -> Smtp | None:
+    if not isinstance(x, dict):
+        return None
+    d = cast(dict[str, object], x)
+    host = text_or(d.get("host"))
+    if not host:
+        return None
+    return Smtp(host, int_or(d.get("port")), bool_or(d.get("ssl")), bool_or(d.get("ssl_direct")),
+                text_or(d.get("auth")), text_or(d.get("user")), text_or(d.get("identity")))
+
+
+def text_or(v: object) -> str | None:
+    return v if isinstance(v, str) and v else None
+
+
+def int_or(v: object) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def bool_or(v: object) -> bool | None:
+    return v if isinstance(v, bool) else None
+
+
+def list_of(v: object) -> list[object]:
+    return cast(list[object], v) if isinstance(v, list) else []
+
+
+def read_mail(home: str) -> Found:
+    """The Mac's Apple Mail accounts, as my-mail lists them for HOME's user. my-mail owns how Apple Mail
+    keeps an account (the IMAP -> SMTP link, the aliases); not installed: no mail account, said."""
+    prog = shutil.which("my-mail")
+    if not prog:
+        return Found(notes=(f"mail: my-mail is not installed -- the mail part needs {MY_MAIL}",))
+    p = run([prog, "apple-mail", "--json", "--home", home])
+    if p.returncode != 0:
+        first = (p.stderr.strip().splitlines() or ["no message"])[0]
+        err("007", f"my-mail apple-mail failed [rc {p.returncode}]: {first}")
+    return parse_mail(p.stdout)
+
+
+def unarchive(blob: bytes) -> object:
+    """An Accounts4.sqlite property value: an NSKeyedArchiver plist as plain Python (dicts, lists, strings,
+    numbers); a plain plist as it is."""
+    raw: object = plistlib.loads(blob)
+    arc = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    if arc.get("$archiver") != "NSKeyedArchiver":
+        return cast(object, raw)
+    objs = cast(list[object], arc["$objects"])
+
+    def res(x: object, depth: int) -> object:
+        if depth > 16:
+            raise ValueError("keyed archive nested too deep")
+        if isinstance(x, plistlib.UID):
+            return res(objs[x.data], depth + 1)
+        if x == "$null":
+            return None
+        if isinstance(x, dict):
+            d = cast(dict[str, object], x)
+            keys, values = d.get("NS.keys"), d.get("NS.objects")
+            if isinstance(keys, list) and isinstance(values, list):
+                return {str(res(k, depth + 1)): res(v, depth + 1)
+                        for k, v in zip(cast(list[object], keys), cast(list[object], values))}
+            if isinstance(values, list):
+                return [res(v, depth + 1) for v in cast(list[object], values)]
+            if "NS.string" in d:
+                return d["NS.string"]
+        return cast(object, x)
+
+    return res(cast(dict[str, object], arc["$top"])["root"], 0)
+
+
+DAV_TYPES: Final[dict[str, DavKind]] = {"com.apple.account.CardDAV": "carddav", "com.apple.account.CalDAV": "caldav"}
+DAV_KEYS: Final = ("Hostname", "PortNumber", "SSLEnabled", "useSSL", "userName", "AccountURL")
+
+
+def read_dav(home: str) -> Found:
+    """HOME's user's CardDAV and CalDAV accounts from Library/Accounts/Accounts4.sqlite, read from a copy
+    with its -wal and -shm so a busy WAL is read whole. Active ones with no parent account: an Apple ID's
+    children come to the phone with its Apple ID."""
+    db = os.path.join(home, ACCOUNTS_DB)
+    with tempfile.TemporaryDirectory(prefix=f"{NAME}-accounts.") as tmp:
+        copy = os.path.join(tmp, "Accounts4.sqlite")
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                shutil.copyfile(db + suffix, copy + suffix)
+            except FileNotFoundError:
+                if not suffix:
+                    return Found(notes=(f"carddav, caldav: no {db}",))
+            except OSError as e:
+                err("006", f"cannot read {os.path.dirname(db)} ({e.strerror}) -- run it as the user whose "
+                           f"home it is")
+        con = sqlite3.connect(copy)
+        try:
+            rows = con.execute(
+                "SELECT a.Z_PK, t.ZIDENTIFIER, a.ZPARENTACCOUNT, a.ZACTIVE, a.ZUSERNAME FROM ZACCOUNT a "
+                "JOIN ZACCOUNTTYPE t ON a.ZACCOUNTTYPE = t.Z_PK WHERE t.ZIDENTIFIER IN (?, ?) ORDER BY a.Z_PK",
+                tuple(DAV_TYPES)).fetchall()
+            props: dict[int, dict[str, object]] = {}
+            for pk, key, blob in con.execute(
+                    f"SELECT ZOWNER, ZKEY, ZVALUE FROM ZACCOUNTPROPERTY WHERE ZKEY IN "
+                    f"({','.join('?' for _ in DAV_KEYS)})", DAV_KEYS):
+                if isinstance(blob, bytes):
+                    props.setdefault(int(pk), {})[str(key)] = unarchive(blob)
+        except (sqlite3.Error, plistlib.InvalidFileException, ValueError, KeyError, IndexError) as e:
+            err("026", f"{db}: {e} -- not the layout this {NAME} reads")
+        finally:
+            con.close()
+    items: list[Item] = []
+    child = inactive = bare = 0
+    for pk, tid, parent, active, uname in rows:
+        p = props.get(int(pk), {})
+        if parent is not None:
+            child += 1
+            continue
+        if not active:
+            inactive += 1
+            continue
+        user, host = text_or(uname) or text_or(p.get("userName")), text_or(p.get("Hostname"))
+        if not user or not host:
+            bare += 1
+            continue
+        ssl = bool_or(p.get("SSLEnabled"))
+        items.append(Dav(DAV_TYPES[str(tid)], host, int_or(p.get("PortNumber")),
+                         ssl if ssl is not None else bool_or(p.get("useSSL")), user, text_or(p.get("AccountURL"))))
+    left = [f"{n} {why}" for n, why in ((child, "of an Apple ID (its Apple ID brings them)"), (inactive, "inactive"),
+                                        (bare, "without a host or user")) if n]
+    return Found(tuple(items), (f"carddav, caldav: not listed: {', '.join(left)}",) if left else ())
+
+
+def computer_name() -> str:
+    p = run([tools["scutil"], "--get", "ComputerName"])
+    return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else socket.gethostname().split(".")[0]
+
+
+# ---------------------------------------------------------------------------
+# the ITEM grammar: the command line, the pick and w's editor lines
+
+def parse_items(words: Sequence[str], items: Sequence[Item]) -> list[Item]:
+    """WORDS as ITEMs of ITEMS, in ITEMS' order: a number as list prints it, a range (3-7), a kind, a
+    kind:<name> (case-insensitive) or all. A word that names nothing is ERROR 004."""
+    picked: set[int] = set()
+    sels = [selector(i).lower() for i in items]
+    for w in words:
+        lw = w.lower()
+        m = re.fullmatch(r"(\d+)(?:-(\d+))?", lw)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+            if not 1 <= a <= b <= len(items):
+                err("004", f"no item {w} -- the items are 1-{len(items)}; `{NAME} list` names them")
+            picked.update(range(a - 1, b))
+            continue
+        hit = {k for k, s in enumerate(sels) if lw == "all" or s.split(":", 1)[0] == lw or s == lw}
+        if not hit:
+            what = "item" if ":" not in lw or lw.split(":", 1)[0] not in KINDS else lw.split(":", 1)[0] + " account" \
+                if not lw.startswith("wifi:") else "network"
+            err("004", f"no {what} {w} -- `{NAME} list` names them")
+        picked |= hit
+    return [i for k, i in enumerate(items) if k in picked]
+
+
+def detail(i: Item) -> str:
+    if isinstance(i, Wifi):
+        return ""
+    if isinstance(i, Mail):
+        hp = f"{i.imap_host}:{i.imap_port}" if i.imap_port else i.imap_host
+        al = f"; {len(i.aliases)} alias{'' if len(i.aliases) == 1 else 'es'}" if i.aliases else ""
+        smtp = ", ".join(f"{s.host}:{s.port}" if s.port else s.host for s in i.smtp)
+        return f"{hp}{' ssl' if i.imap_ssl else ''}{al}; SMTP {smtp}"
+    return f"{i.host}:{i.port}" if i.port else i.host
+
+
+def item_lines(items: Sequence[Item], marks: Sequence[str] = ()) -> list[str]:
+    """One numbered line an item, as list prints it; MARKS (one an item) go before the number."""
+    w = max((len(selector(i)) for i in items), default=0)
+    lines: list[str] = []
+    for k, i in enumerate(items):
+        d = detail(i)
+        mark = f"{marks[k]} " if marks else ""
+        lines.append(f"{mark}{k + 1:>4}  {selector(i):<{w}}  {d}".rstrip() if d else f"{mark}{k + 1:>4}  {selector(i)}")
+    return lines
+
+
+@dataclass(frozen=True)
+class Mac:
+    """Everything list shows: the items, in list's order, and what was left out."""
+    host: str
+    user: str
+    iface: str
+    items: tuple[Item, ...]
+    notes: tuple[str, ...]
+
+
+def read_mac(c: Conf, iface: str) -> Mac:
+    PHASE[0] = "reading the Wi-Fi networks"
+    used, wifi = read_wifi(iface, c.skip_ssids)
+    PHASE[0] = "reading the mail accounts (my-mail)"
+    mail = read_mail(c.home)
+    PHASE[0] = "reading the CardDAV and CalDAV accounts"
+    dav = read_dav(c.home)
+    items = wifi.items + mail.items + tuple(sorted(dav.items, key=lambda d: kind_of(d) == "caldav"))
+    return Mac(socket.gethostname().split(".")[0], os.path.basename(c.home.rstrip("/")) or c.home, used, items,
+               wifi.notes + mail.notes + dav.notes)
+
+
+def counts(items: Sequence[Item]) -> str:
+    n = {k: sum(1 for i in items if kind_of(i) == k) for k in KINDS}
+    return f"{n['wifi']} Wi-Fi, {n['mail']} mail, {n['carddav']} CardDAV, {n['caldav']} CalDAV"
+
+
+def cmd_list(c: Conf, iface: str) -> int:
+    """What this Mac can put into a profile, one numbered line each. Reads no password."""
+    m = read_mac(c, iface)
+    info(f" >>> {m.host}, accounts of {m.user}: {counts(m.items)}")
+    for ln in item_lines(m.items):
+        out(ln)
+    for n in m.notes:
+        info(f" >>> {n}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# the pick: at a terminal, which items go into the profile
+
+PICK_HELP: Final = """\
+|   a number, a range (3-7) or an ITEM (wifi, mail:<ADDRESS>, all, ...) toggles it
+|   o  take the proposal (every Wi-Fi network)
+|   e  edit the choice as ITEM lines in $EDITOR
+|   q  write the profile
+|   Q  cancel: nothing is written (asks first when the proposal was changed)
+|   ?  this help"""
+
+
+def ask(prompt: str) -> str | None:
+    """One answer line from the person; None at the end of the input."""
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    line = sys.stdin.readline()
+    return line.rstrip("\n").strip() if line else None
+
+
+def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Item] | None:
+    """The interactive choice, starting from PROPOSAL; None when cancelled."""
+    chosen = set(proposal)
+
+    def marks() -> list[str]:
+        return ["|   [x]" if i in chosen else "|   [ ]" for i in items]
+
+    out(f"| {host}: what goes into the profile? (o: every Wi-Fi network)")
+    for ln in item_lines(items, marks()):
+        out(ln)
+    out("| digits/range/ITEM toggle  o proposal  e edit  q write  Q cancel  ?")
+    while True:
+        a = ask(" > ")
+        if a is None or a == "Q":
+            n = len(chosen ^ set(proposal))
+            if a is None or not n:
+                return None
+            y = ask(f"| Are you sure that you want to discard {n} change{'' if n == 1 else 's'} and quit? (y/n) ")
+            if y is None or y == "y":
+                return None
+            continue
+        if a == "q":
+            if chosen:
+                return [i for i in items if i in chosen]
+            out("| nothing is picked -- pick an item, or Q cancels")
+            continue
+        if a == "?":
+            out(PICK_HELP)
+            continue
+        if not a:
+            continue
+        try:
+            if a == "o":
+                changed, chosen = list(items), set(proposal)
+            elif a == "e":
+                want = edit_choice(items, chosen)
+                changed, chosen = list(items), set(want)
+            else:
+                changed = parse_items(a.split(), items)
+                for i in changed:
+                    if i in chosen:
+                        chosen.discard(i)
+                    elif buildable(i):
+                        chosen.add(i)
+                    else:
+                        out(f"| {selector(i)}: not built yet -- this version writes Wi-Fi networks only")
+        except Err as e:
+            out(f"| ERROR {e.code}: {e.msg}")
+            continue
+        all_lines = item_lines(items, marks())
+        for k, i in enumerate(items):
+            if i in changed:
+                out(all_lines[k])
+
+
+def edit_choice(items: Sequence[Item], chosen: set[Item]) -> list[Item]:
+    """e: the choice as ITEM lines in $EDITOR (vi); what is saved is the new choice."""
+    fd, path = tempfile.mkstemp(prefix=f"{NAME}-pick.", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write("# one ITEM a line; a line starting # is not read. Not in the list:\n")
+            fh.write("".join(f"# {selector(i)}\n" for i in items if i not in chosen))
+            fh.write("".join(f"{selector(i)}\n" for i in items if i in chosen))
+        editor = shlex.split(os.environ.get("EDITOR", "") or "vi")
+        subprocess.run([*editor, path])
+        with open(path) as fh:
+            words = [ln.strip() for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
+    finally:
+        os.remove(path)
+    got = [i for i in items if i in set(sum((parse_one(w, items) for w in words), list[Item]()))]
+    not_yet = [selector(i) for i in got if not buildable(i)]
+    if not_yet:
+        err("009", f"not built yet: {', '.join(not_yet)} -- this version writes Wi-Fi networks only")
+    return got
+
+
+def parse_one(word: str, items: Sequence[Item]) -> list[Item]:
+    return parse_items([word], items)
+
+
+# ---------------------------------------------------------------------------
+# passwords: the one owner of `security`
+
+@dataclass(frozen=True)
+class Secret:
+    """A password and the keychain it came from; never printed."""
+    value: str = field(repr=False)
+    keychain: Literal["login", "System"]
+
+
+def wifi_password(ssid: str) -> Secret | None:
+    """SSID's password from the login keychain, then the System one; None: neither gives it (open, 802.1X,
+    or the prompt denied). It comes back on security's stdout: never an argument, never logged."""
+    for where, extra in (("login", []), ("System", [SYSTEM_KEYCHAIN])):
+        p = run([tools["security"], "find-generic-password", "-D", "AirPort network password", "-a", ssid, "-w",
+                 *extra])
+        value = p.stdout.rstrip("\n")
+        if p.returncode == 0 and value:
+            dbg(f"{ssid}: [password: {len(value)} chars, {where} keychain]")
+            return Secret(value, "login" if where == "login" else "System")
+        dbg(f"{ssid}: no password in the {where} keychain [security rc {p.returncode}]")
+    return None
+
+
+# ---------------------------------------------------------------------------
+# the profile
+
+def payload_uuid(identifier: str) -> str:
+    """The same identifier gives the same UUID: a rebuild replaces, it does not add."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, identifier)).upper()
+
+
+def wifi_payload(w: Wifi, password: str, prefix: str) -> dict[str, object]:
+    ident = f"{prefix}.wifi.{w.ssid}"
+    return {"PayloadType": "com.apple.wifi.managed", "PayloadVersion": 1, "PayloadIdentifier": ident,
+            "PayloadUUID": payload_uuid(ident), "PayloadDisplayName": f"Wi-Fi {w.ssid}", "SSID_STR": w.ssid,
+            "Password": password, "EncryptionType": "Any", "AutoJoin": True, "HIDDEN_NETWORK": False}
+
+
+def profile(payloads: list[dict[str, object]], display: str, prefix: str) -> dict[str, object]:
+    return {"PayloadContent": payloads, "PayloadType": "Configuration", "PayloadVersion": 1,
+            "PayloadIdentifier": prefix, "PayloadUUID": payload_uuid(prefix), "PayloadDisplayName": display,
+            "PayloadRemovalDisallowed": False}
+
+
+def write_profile(path: str, prof: dict[str, object]) -> None:
+    """PROF into PATH, 0600 from the first byte: <PATH>.part, plutil -lint, rename. A failure removes the
+    .part (it holds the passwords) and says so."""
+    part = f"{path}.part"
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            plistlib.dump(prof, fh)
+    except OSError as e:
+        remove_quietly(part)
+        err("008", f"cannot write {part}: {e.strerror} -- nothing is left behind")
+    p = run([tools["plutil"], "-lint", "-s", part])
+    if p.returncode != 0:
+        remove_quietly(part)
+        err("008", f"the profile is no valid plist [plutil rc {p.returncode}]: {p.stdout.strip()} -- "
+                   f"{part} removed")
+    if os.path.lexists(path):
+        remove_quietly(part)
+        err("005", f"'{path}' appeared while building -- not overwritten; {part} removed")
+    os.rename(part, path)
+
+
+def remove_quietly(path: str) -> None:
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def offer_removal(path: str, folder: str) -> None:
+    """At a terminal: y removes the profile (and FOLDER, the private folder made for it), n keeps it; else the
+    rm is printed. rm, not the Trash, which would keep the passwords; the profile is rebuilt at will."""
+    target = folder or path
+    rm = f"rm -r {shlex.quote(folder)}" if folder else f"rm {shlex.quote(path)}"
+    if not at_terminal():
+        info(f"     > once installed: {rm}")
+        return
+    while True:
+        a = ask("| installed on the phone? y removes the file, n keeps it\n > ")
+        if a == "y":
+            os.remove(path)
+            if folder:
+                os.rmdir(folder)
+            out(f" >>> removed {target} [rm]")
+            return
+        if a == "n" or a is None:
+            out(f" >>> kept {path}; once installed: {rm}")
+            return
+
+
+def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
+    """The profile holding WORDS' items; no WORD at a terminal: the pick."""
+    if output and os.path.lexists(output):
+        err("005", f"'{output}' exists -- not overwritten; name another -o FILE or remove it")
+    if not words and not at_terminal():
+        err("003", "build needs an ITEM when not at a terminal -- e.g. build wifi")
+    m = read_mac(c, iface)
+    if words:
+        chosen = parse_items(words, m.items)
+    else:
+        PHASE[0] = "asking what goes into the profile"
+        got = pick(m.host, m.items, [i for i in m.items if isinstance(i, Wifi)])
+        if got is None:
+            out(" >>> cancelled -- nothing written")
+            return 0
+        chosen = got
+    not_yet = [selector(i) for i in chosen if not buildable(i)]
+    if not_yet:
+        err("009", f"not built yet: {', '.join(not_yet)} -- this version writes Wi-Fi networks only "
+                   f"(the accounts' payloads follow)")
+    PHASE[0] = "reading the passwords from the keychain"
+    payloads: list[dict[str, object]] = []
+    skipped: list[str] = []
+    where = {"login": 0, "System": 0}
+    wifis = [i for i in chosen if isinstance(i, Wifi)]
+    for w in wifis:
+        s = wifi_password(w.ssid)
+        if s is None:
+            skipped.append(w.ssid)
+            continue
+        where[s.keychain] += 1
+        payloads.append(wifi_payload(w, s.value, c.id_prefix))
+    n = len(payloads)
+    info(f" >>> wifi: {n} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
+    if skipped:
+        info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
+    if not payloads:
+        err("010", "no picked item has a readable password -- nothing written")
+    PHASE[0] = "writing the profile"
+    os.umask(0o077)
+    computer = computer_name()
+    folder = ""
+    if output:
+        path = output
+    else:
+        folder = tempfile.mkdtemp(prefix=f"{NAME}.")
+        path = os.path.join(folder, computer.replace("/", "-") + ".mobileconfig")
+    try:
+        write_profile(path, profile(payloads, f"From {computer}", c.id_prefix))
+    except Err:
+        if folder:
+            os.rmdir(folder)
+        raise
+    out(f" >>> {n} payload{'' if n == 1 else 's'} written to {path} [plutil ok]")
+    info(f"     > it holds {n} password{'' if n == 1 else 's'} [wifi {n}]: AirDrop it to the iPhone, never mail "
+         f"it, and install it there")
+    PHASE[0] = "asking whether the profile is installed"
+    offer_removal(path, folder)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# --version, usage
+
+def build_id() -> str:
+    """A hash of the running file: two installs compare by their --version."""
+    with open(os.path.realpath(__file__), "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()[:12]
+
+
+def version_string() -> str:
+    """The number, whether these bytes ARE that release, and the build id. In the tool's OWN repository
+    (its top is this directory) git counts the commits since the release commit -- the last one that
+    changed the VERSION line, which only `my-rollout release` sets. Anywhere else -- a deployed copy, a
+    repository of other projects -- the stamped commit answers."""
+    me = os.path.realpath(__file__)
+    here, rel = os.path.dirname(me), os.path.basename(me)
+
+    def git(*a: str) -> str:
+        p = subprocess.run(["git", "-C", here, *a], capture_output=True, text=True)
+        return p.stdout.strip() if p.returncode == 0 else ""
+
+    if shutil.which("git"):
+        top = git("rev-parse", "--show-toplevel")
+        base = git("log", "-n", "1", "--format=%h", "-G", "^VERSION: Final = ", "--", rel) \
+            if top and os.path.realpath(top) == here else ""
+        count = git("rev-list", "--count", f"{base}..HEAD") if base else ""
+        if count.isdigit():
+            n = int(count)
+            if n == 0:
+                return f"{NAME} {VERSION} ({base}: the {VERSION} release commit, build {build_id()})"
+            return (f"{NAME} {VERSION}+{n} ({base}..{git('rev-parse', '--short', 'HEAD')}: {n} commit(s) past "
+                    f"the {VERSION} release, unreleased, build {build_id()})")
+    if SCRIPT_COMMIT:
+        return f"{NAME} {VERSION} (commit {SCRIPT_COMMIT}, build {build_id()})"
+    return f"{NAME} {VERSION} (build {build_id()}, unstamped)"
+
+
+USAGE: Final = """\
+usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
+       my-mobileconfig [<OPTION>...] list
+
+  list           what this Mac can put into a profile, one numbered line
+                 each: the Wi-Fi networks, the main user's mail (from
+                 my-mail), CardDAV and CalDAV accounts. Reads no password.
+  build [<ITEM>...]
+                 write a profile holding the ITEMs. No ITEM at a terminal
+                 (and the bare call): pick them, keys below. No ITEM and
+                 no terminal: an error. This version writes Wi-Fi
+                 networks; mail, CardDAV and CalDAV are listed only.
+
+  <ITEM>         a number as list prints it, a range (3-7), or
+                 wifi | wifi:<SSID> | mail | mail:<ADDRESS>
+                 | carddav[:<USER>] | caldav[:<USER>] | all
+                 (case-insensitive)
+
+  -o <FILE>      the profile (default: <ComputerName>.mobileconfig in a
+                 new private temp folder); an existing FILE is refused
+  --interface <IFACE>
+                 the Wi-Fi interface (default: found via networksetup)
+  --config <FILE>  the config file (default: searched, see README)
+  --create-config [<FILE>]
+                 the config's defaults, on stdout or into a new FILE
+  -Q | -D        quiet (the result alone) | debug (each command, stderr)
+  -h, --help     this text
+  --version      version and build
+  --run-tests [--list | --titles <FILE> | <FILTER>]
+                 the tests inside the tool
+
+The pick: a number, a range or an ITEM toggles it; o takes the proposal
+(every Wi-Fi network); e edits the choice as ITEM lines in $EDITOR;
+q writes the profile; Q cancels (asks first when the proposal was
+changed); ? this help.
+
+The profile holds its passwords in PLAIN TEXT: AirDrop it, never mail it;
+delete it once installed.
+Exit: 0 written, listed or cancelled; 1 an error (ERROR NNN); 2 a usage
+error; 130 interrupted; 70 a bug (its trace in a file, named).
+"""
+
+
+# ---------------------------------------------------------------------------
+# main
+
+def internal_error() -> int:
+    """An exception nothing expected: one line on stderr, the trace in a file."""
+    import traceback
+    e = sys.exc_info()[1]
+    d = log_dir[0] if log_dir[0] and os.path.isdir(log_dir[0]) else tempfile.gettempdir()
+    path = os.path.join(d, f"{NAME}.trace")
+    try:
+        with open(path, "w") as fh:
+            fh.write(f"{version_string()} while {PHASE[0]}\n")
+            traceback.print_exc(file=fh)
+        where = f"the trace is in {path}"
+    except OSError:
+        where = "the trace could not be written"
+    sys.stderr.write(f"ERROR 027: internal error while {PHASE[0]}: {type(e).__name__}: {e} -- {where}\n")
+    return 70
+
+
+def main(argv: Sequence[str]) -> int:
+    try:
+        return _main(list(argv))
+    except Err as e:
+        sys.stderr.write(f"ERROR {e.code}: {e.msg}\n")
+        return e.exit_code
+    except KeyboardInterrupt:
+        sys.stderr.write(f"\n{NAME}: interrupted (Ctrl-C) while {PHASE[0]} -- nothing is half-written; "
+                         f"run it again to go on\n")
+        return 130
+    except Exception:
+        return internal_error()
+
+
+VERBS: Final = ("list", "build")
+
+
+def _main(args: list[str]) -> int:
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    PHASE[0] = "reading the arguments"
+    if args[:1] in (["-h"], ["--help"]):
+        sys.stdout.write(USAGE)
+        return 0
+    if args[:1] == ["--version"]:
+        sys.stdout.write(version_string() + "\n")
+        return 0
+    if args[:1] == ["--run-tests"]:
+        return cmd_run_tests(args[1:])
+    if args[:1] == ["--create-config"]:
+        if len(args) > 2:
+            err("018", f"--create-config takes one FILE at most, got {len(args) - 1}", 2)
+        return create_config(args[1] if len(args) > 1 else "")
+    verb, words, output, iface, config = "", list[str](), "", "", ""
+    k = 0
+    while k < len(args):
+        a = args[k]
+        if a in ("-o", "--interface", "--config"):
+            if k + 1 >= len(args) or not args[k + 1]:
+                err("018", f"{a} needs a value -- `{NAME} --help`", 2)
+            v = args[k + 1]
+            if a == "-o":
+                output = v
+            elif a == "--interface":
+                iface = v
+            else:
+                config = v
+            k += 2
+            continue
+        if a == "-Q":
+            OUT.quiet = True
+        elif a == "-D":
+            OUT.dbg = True
+        elif a.startswith("-") and not re.fullmatch(r"\d+(-\d+)?", a):
+            err("017", f"unknown option '{a}' -- `{NAME} --help`", 2)
+        elif not verb and a in VERBS:
+            verb = a
+        else:
+            words.append(a)
+        k += 1
+    verb = verb or "build"
+    if verb == "list" and (words or output):
+        err("019", f"list takes no ITEM and no -o: {' '.join(words + ([f'-o {output}'] if output else []))}", 2)
+    PHASE[0] = "reading the config"
+    c = read_conf(config)
+    PHASE[0] = f"running {verb}"
+    if verb == "list":
+        return cmd_list(c, iface)
+    return cmd_build(c, iface, words, output)
+
+
+# ---------------------------------------------------------------------------
+# --run-tests: the tool run as a program, this Mac's commands fakes in the test's own folder
+
+def test_plant(spec: str) -> None:
+    """What a test plants in the tool it runs: site=<file> the site file, bin=<dir> the system commands
+    there (networksetup, security, scutil, plutil -- those present), tty (at a terminal), boom (an
+    exception nothing expects)."""
+    global site_conf, at_terminal, cmd_list
+    key, _, val = spec.partition("=")
+    if key == "site":
+        site_conf = val
+    elif key == "bin":
+        for name in tools:
+            if os.path.exists(os.path.join(val, name)):
+                tools[name] = os.path.join(val, name)
+    elif key == "tty":
+        at_terminal = lambda: True                  # noqa: E731
+    elif key == "boom":
+        def boom(c: Conf, iface: str) -> int:
+            raise ZeroDivisionError("planted by the test")
+        cmd_list = boom
+    else:
+        raise ValueError(f"no plant {spec!r}")
+
+
+LOADER: Final = """\
+import sys, importlib.util, importlib.machinery
+ld = importlib.machinery.SourceFileLoader("my_mobileconfig", sys.argv[1])
+spec = importlib.util.spec_from_loader("my_mobileconfig", ld)
+assert spec is not None
+m = importlib.util.module_from_spec(spec)
+ld.exec_module(m)
+for part in sys.argv[2].split(","):
+    if part != "-":
+        m.test_plant(part)
+sys.exit(m.main(sys.argv[3:]))
+"""
+
+NETWORKSETUP: Final = """\
 #!/bin/dash
-# Build an iOS configuration profile (.mobileconfig) holding every Wi-Fi
-# network this Mac remembers, with its password, for AirDrop to an iPhone.
-# The profile holds the passwords in PLAIN TEXT: trash it once installed.
+case $1 in
+  -listallhardwareports) cat "{d}/ports" ;;
+  -listpreferredwirelessnetworks) [ "$2" = en0 ] || {{ echo "Error: $2 is not a Wi-Fi interface."; exit 10; }}
+                                  cat "{d}/nets" ;;
+esac
+"""
 
-usage() {
-  cat <<_EOF
-usage: wifi-profile.sh [-i <IFACE>] [-o <FILE>] [-h]
-
-  -i <IFACE>  Wi-Fi interface (default: found via networksetup)
-  -o <FILE>   output profile (default: a new private temp directory)
-
-Reads each password with 'security' -- macOS asks once per network (an
-admin password for System-keychain entries; "Always Allow" saves clicks).
-Networks without a readable password (open, 802.1X) are skipped and listed.
-_EOF
-}
-
-err() { _c=$1; shift; echo "ERROR $_c: $*" 1>&2; exit 1; }
-
-IFACE=""; OUT=""
+# Answers find-generic-password ... -a <SSID> -w [<keychain>] from {d}/kc.login/<SSID> or kc.System/<SSID>.
+SECURITY: Final = """\
+#!/bin/dash
+kc=login; ssid=""
 while [ $# -gt 0 ]; do
   case $1 in
-    -i) [ $# -ge 2 ] || err 00001 "-i needs an interface"; IFACE=$2; shift 2 ;;
-    -o) [ $# -ge 2 ] || err 00002 "-o needs a file"; OUT=$2; shift 2 ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage 1>&2; err 00003 "unknown argument '$1'" ;;
+    -a) ssid=$2; shift ;;
+    */System.keychain) kc=System ;;
   esac
+  shift
 done
+echo "$kc $ssid" >> "{d}/security.calls"
+[ -f "{d}/kc.$kc/$ssid" ] || {{ echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }}
+cat "{d}/kc.$kc/$ssid"
+"""
 
-umask 077   # the profile holds passwords: owner-only from the first byte
+PORTS: Final = """\
 
-if [ -z "$IFACE" ]; then
-  IFACE=$(networksetup -listallhardwareports |
-          awk '/^Hardware Port: (Wi-Fi|AirPort)$/ { f = 1; next } f && /^Device:/ { print $2; exit }')
-  [ -n "$IFACE" ] || err 00004 "no Wi-Fi interface found -- pass -i <IFACE>"
-fi
-if [ -z "$OUT" ]; then
-  _d=$(mktemp -d "${TMPDIR:-/tmp}/wifi-profile.XXXXXX") || err 00005 "mktemp -d failed"
-  OUT=$_d/wifi-networks.mobileconfig
-fi
-[ -e "$OUT" ] && err 00006 "'$OUT' exists -- refusing to overwrite"
+Hardware Port: Ethernet
+Device: en1
+Ethernet Address: 00:00:00:00:00:01
 
-TMP=$OUT.part
-trap 'rm -f "$TMP"; echo "wifi-profile.sh: interrupted -- no profile written" 1>&2; exit 130' INT TERM
+Hardware Port: Wi-Fi
+Device: en0
+Ethernet Address: 00:00:00:00:00:02
+"""
 
-SSIDS=$(networksetup -listpreferredwirelessnetworks "$IFACE") ||
-  err 00007 "networksetup failed for interface '$IFACE'"
 
-xml() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' \
-                               -e 's/"/\&quot;/g' -e "s/'/\&apos;/g"; }
+class T:
+    """What a test gets: its own directory, site, fake commands and the verdict helpers."""
 
-lookup() {   # password of SSID $1 on stdout; login keychain first, then System
-  security find-generic-password -D "AirPort network password" -a "$1" -w 2>/dev/null ||
-  security find-generic-password -D "AirPort network password" -a "$1" -w \
-           /Library/Keychains/System.keychain 2>/dev/null
-}
+    def __init__(self) -> None:
+        self.root = ""
+        self.passed = 0
+        self.failed = 0
 
-n=0; total=0; skipped=""
-{
-  cat <<_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>PayloadContent</key>
-  <array>
-_EOF
-  while IFS= read -r line; do
-    case $line in "Preferred networks on"*|"") continue ;; esac
-    ssid=${line#"${line%%[! 	]*}"}   # strip the leading tab
-    total=$((total + 1))
-    if ! pw=$(lookup "$ssid") || [ -z "$pw" ]; then
-      skipped="$skipped    > $ssid
-"
-      continue
-    fi
-    n=$((n + 1))
-    cat <<_EOF
-    <dict>
-      <key>PayloadType</key><string>com.apple.wifi.managed</string>
-      <key>PayloadVersion</key><integer>1</integer>
-      <key>PayloadIdentifier</key><string>local.wifi-import.$n</string>
-      <key>PayloadUUID</key><string>$(uuidgen)</string>
-      <key>PayloadDisplayName</key><string>Wi-Fi $(xml "$ssid")</string>
-      <key>SSID_STR</key><string>$(xml "$ssid")</string>
-      <key>Password</key><string>$(xml "$pw")</string>
-      <key>EncryptionType</key><string>Any</string>
-      <key>AutoJoin</key><true/>
-      <key>HIDDEN_NETWORK</key><false/>
-    </dict>
-_EOF
-  done <<_EOF
-$SSIDS
-_EOF
-  cat <<_EOF
-  </array>
-  <key>PayloadType</key><string>Configuration</string>
-  <key>PayloadVersion</key><integer>1</integer>
-  <key>PayloadIdentifier</key><string>local.wifi-import</string>
-  <key>PayloadUUID</key><string>$(uuidgen)</string>
-  <key>PayloadDisplayName</key><string>Wi-Fi networks from $(xml "$(scutil --get ComputerName 2>/dev/null || hostname)")</string>
-  <key>PayloadRemovalDisallowed</key><false/>
-</dict>
-</plist>
-_EOF
-} > "$TMP" || err 00008 "could not write '$TMP'"   # a { } group: no subshell, counters survive
+    def ok(self, what: str) -> None:
+        sys.stdout.write(f"  ok   {what}\n")
+        self.passed += 1
 
-if [ -n "$skipped" ]; then
-  echo " >>> skipped (no readable password -- open or 802.1X network, or prompt denied):"
-  printf '%s' "$skipped"
-fi
+    def bad(self, what: str) -> None:
+        sys.stdout.write(f"  FAIL {what}\n")
+        self.failed += 1
 
-plutil -lint -s "$TMP" || { rm -f "$TMP"; err 00009 "generated profile is not a valid plist"; }
-mv "$TMP" "$OUT" || err 00010 "could not move profile to '$OUT'"
-echo " >>> $n of $total networks written to $OUT [plutil ok]"
-echo "    > AirDrop it to the iPhone, install it, then: trash \"$OUT\""
+    def is_(self, what: str, got: object, want: object) -> None:
+        if got == want:
+            self.ok(what)
+        else:
+            self.bad(f"{what} (want {want!r}, got {got!r})")
+
+    def p(self, *rel: str) -> str:
+        return os.path.join(self.root, *rel)
+
+    def write(self, rel: str, text: str, mode: int = 0o644) -> str:
+        path = self.p(rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def setup(self, root: str) -> None:
+        self.root = root
+        for d in ("home", "bin", "sys", "tmp", "kc.login", "kc.System"):
+            os.makedirs(self.p(d))
+        self.site()
+        self.write("conf", "## the test's config\n")
+        self.write("sys/networksetup", NETWORKSETUP.format(d=self.root), 0o755)
+        self.write("sys/security", SECURITY.format(d=self.root), 0o755)
+        self.write("sys/scutil", "#!/bin/dash\necho 'Test Mac'\n", 0o755)
+        self.write("ports", PORTS)
+        self.nets("HomeNet", "Office")
+
+    def site(self, **over: str) -> None:
+        kv = {"MY_HOME": self.p("home"), "LOG_BASE_DIR": self.p("log")}
+        kv.update(over)
+        self.write("site.conf", "".join(f'{k}="{v}"\n' for k, v in kv.items() if v))
+
+    def nets(self, *ssids: str) -> None:
+        self.write("nets", "Preferred networks on en0:\n" + "".join(f"\t{s}\n" for s in ssids))
+
+    def key(self, ssid: str, pw: str, kc: str = "login") -> None:
+        self.write(f"kc.{kc}/{ssid}", pw + "\n")
+
+    def my_mail(self, accounts: list[dict[str, object]], rc: int = 0) -> None:
+        """A fake my-mail on PATH: its argv into my-mail.args, ACCOUNTS as apple-mail --json."""
+        self.write("my-mail.json", json.dumps(accounts))
+        self.write("bin/my-mail", f'#!/bin/dash\necho "$@" > "{self.p("my-mail.args")}"\n'
+                                  f'[ {rc} = 0 ] || {{ echo "ERROR 315: planted" >&2; exit {rc}; }}\n'
+                                  f'cat "{self.p("my-mail.json")}"\n', 0o755)
+
+    def proc(self, args: Sequence[str], plant: str = "-", env: dict[str, str] | None = None,
+             stdin: bool = False) -> subprocess.Popen[bytes]:
+        """PLANT: what test_plant plants, comma-separated, beside the test's site file and fake commands.
+        PATH is the test's bin and the system's alone: the real my-mail is never reached. The run is
+        `python3 <loader file> ...`, never -c, and keeps MY_ROLLOUT_REACH*."""
+        e = {"PATH": self.p("bin") + ":/usr/bin:/bin", "HOME": self.p("home"), "USER": os.environ.get("USER", ""),
+             "TMPDIR": self.p("tmp"), CONFIG_ENV: self.p("conf"), "LANG": "en_US.UTF-8"}
+        e.update({k: v for k, v in os.environ.items() if k.startswith("MY_ROLLOUT_REACH")})
+        e.update(env or {})
+        e = {k: v for k, v in e.items() if v}
+        loader = self.p("loader.py")
+        if not os.path.exists(loader):
+            self.write("loader.py", LOADER)
+        plants = f"site={self.p('site.conf')},bin={self.p('sys')}" + ("" if plant == "-" else f",{plant}")
+        return subprocess.Popen(
+            [sys.executable, "-I", "-S", "-B", loader, os.path.realpath(__file__), plants, *args],
+            cwd=self.root, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdin=subprocess.PIPE if stdin else subprocess.DEVNULL)
+
+    def run(self, *args: str, plant: str = "-", env: dict[str, str] | None = None,
+            stdin: str | None = None) -> tuple[int, str, str]:
+        p = self.proc(args, plant, env, stdin is not None)
+        o, e = p.communicate(None if stdin is None else stdin.encode())
+        return p.returncode, o.decode(errors="replace"), e.decode(errors="replace")
+
+    def profile(self, path: str) -> dict[str, object]:
+        with open(path, "rb") as fh:
+            return cast(dict[str, object], plistlib.load(fh))
+
+
+def ssids_in(prof: dict[str, object]) -> list[str]:
+    return [str(cast(dict[str, object], x)["SSID_STR"]) for x in cast(list[object], prof["PayloadContent"])]
+
+
+def listed(o: str) -> list[list[str]]:
+    """list's numbered item lines in O, each as its words after the number."""
+    return [ln.split()[1:] for ln in o.splitlines() if re.match(r" *\d+  \S", ln)]
+
+
+def written(o: str) -> str:
+    m = re.search(r"written to (.+) \[plutil ok\]", o)
+    return m.group(1) if m else ""
+
+
+def mail_account(**over: object) -> dict[str, object]:
+    """One account as my-mail apple-mail --json (v0.33) gives it: 2 enabled aliases, 1 disabled, 2 SMTP."""
+    a: dict[str, object] = {
+        "uuid": "A1", "size_kib": 4, "enabled": True, "user": "me-login", "description": "Work", "type": "IMAP",
+        "address": "me@example.org", "full_name": "M E",
+        "aliases": [
+            {"address": "a@example.org", "display_name": None, "enabled": True, "primary": False, "default": True,
+             "address_enabled": True},
+            {"address": "b@example.net", "display_name": "B", "enabled": True, "primary": False, "default": True,
+             "address_enabled": True},
+            {"address": "off@example.net", "display_name": None, "enabled": False, "primary": False,
+             "default": True, "address_enabled": True}],
+        "imap": {"host": "imap.example.org", "port": 993, "ssl": True, "ssl_direct": True, "auth": "PLAIN"},
+        "smtp": [{"host": "smtp.example.org", "port": 587, "ssl": True, "ssl_direct": False, "auth": "PLAIN",
+                  "user": "me-login", "identity": "me@example.org"},
+                 {"host": "mx2.example.net", "port": 465, "ssl": True, "ssl_direct": True, "auth": None,
+                  "user": None, "identity": "b@example.net"}]}
+    a.update(over)
+    return a
+
+
+ON_MY_MAC: Final[dict[str, object]] = {
+    "uuid": "B2", "size_kib": 4, "enabled": True, "user": None, "description": "On My Mac", "type": "On My Device",
+    "address": None, "full_name": None, "aliases": None, "imap": None, "smtp": []}
+
+
+def archived(value: object) -> bytes:
+    """VALUE as Accounts4.sqlite keeps a property: an NSKeyedArchiver plist."""
+    return plistlib.dumps({"$archiver": "NSKeyedArchiver", "$version": 100000, "$top": {"root": plistlib.UID(1)},
+                           "$objects": ["$null", value]}, fmt=plistlib.FMT_BINARY)
+
+
+def accounts_db(t: T, rows: list[tuple[int, str, int | None, int, str | None, dict[str, object]]]) -> str:
+    """An Accounts4.sqlite in the test's home: ROWS (pk, type identifier, parent, active, user, properties)."""
+    path = t.p("home", ACCOUNTS_DB)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    con = sqlite3.connect(path)
+    con.executescript("""
+        CREATE TABLE ZACCOUNTTYPE (Z_PK INTEGER PRIMARY KEY, ZIDENTIFIER VARCHAR);
+        CREATE TABLE ZACCOUNT (Z_PK INTEGER PRIMARY KEY, ZACCOUNTTYPE INTEGER, ZPARENTACCOUNT INTEGER,
+                               ZACTIVE INTEGER, ZUSERNAME VARCHAR);
+        CREATE TABLE ZACCOUNTPROPERTY (Z_PK INTEGER PRIMARY KEY, ZOWNER INTEGER, ZKEY VARCHAR, ZVALUE BLOB);
+        INSERT INTO ZACCOUNTTYPE VALUES (1, 'com.apple.account.CardDAV'), (2, 'com.apple.account.CalDAV'),
+                                        (3, 'com.apple.account.IMAP'), (4, 'com.apple.account.AppleAccount');""")
+    tid = {"com.apple.account.CardDAV": 1, "com.apple.account.CalDAV": 2, "com.apple.account.IMAP": 3,
+           "com.apple.account.AppleAccount": 4}
+    for pk, kind, parent, active, user, props in rows:
+        con.execute("INSERT INTO ZACCOUNT VALUES (?, ?, ?, ?, ?)", (pk, tid[kind], parent, active, user))
+        for k, v in props.items():
+            con.execute("INSERT INTO ZACCOUNTPROPERTY (ZOWNER, ZKEY, ZVALUE) VALUES (?, ?, ?)", (pk, k, archived(v)))
+    con.commit()
+    con.close()
+    return path
+
+
+def t_suite_guard(t: T) -> None:
+    with open(os.path.realpath(__file__)) as fh:
+        defs: list[str] = re.findall(r"^def (t_\w+)\(", fh.read(), flags=re.M)
+    listed = [fn.__name__ for _, fn in TESTS]
+    titles = [title for title, _ in TESTS]
+    t.is_("the suite: no test function defined twice (the later one silently replaces the first)",
+          sorted({d for d in defs if defs.count(d) > 1}), [])
+    t.is_("...every one in the run list, exactly once",
+          (sorted(set(defs) - set(listed)), sorted({x for x in listed if listed.count(x) > 1})),
+          (list[str](), list[str]()))
+    t.is_("...every title unique -- --titles picks by title", sorted({x for x in titles if titles.count(x) > 1}), [])
+
+
+def t_runner(t: T) -> None:
+    rc, o, _ = t.run("--run-tests", "--list")
+    t.is_("--run-tests --list: one '<title> TAB <function>' per test, nothing run",
+          (rc, o.splitlines()[:1], len(o.splitlines())), (0, [f"{TESTS[0][0]}\t{TESTS[0][1].__name__}"], len(TESTS)))
+    titles = t.write("titles", "no test has this title\n")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("ADVERSARIAL: --titles naming a title no test has: the plan 0, said, the run FAILS",
+          (rc, o.startswith("1..0\n"), "'no test has this title'" in o), (1, True, True))
+    t.write("titles", "")
+    rc, o, _ = t.run("--run-tests", "--titles", titles)
+    t.is_("--titles with an empty FILE: the plan 0, rc 0", (rc, o.startswith("1..0\n")), (0, True))
+    rc, _, e = t.run("--run-tests", "--titles", t.p("nope"))
+    t.is_("--titles with a FILE that is not there: rc 1, named", (rc, e.startswith("ERROR 025")), (1, True))
+
+
+def t_face(t: T) -> None:
+    rc, o, _ = t.run("--help")
+    t.is_("--help: the usage, rc 0", (rc, o.startswith("usage: my-mobileconfig")), (0, True))
+    rc, o, _ = t.run("--version")
+    t.is_("--version: the name and the number", (rc, o.startswith(f"{NAME} {VERSION}")), (0, True))
+    rc, _, e = t.run("--bogus")
+    t.is_("a bad option: ERROR 017, rc 2", (rc, e.startswith("ERROR 017")), (2, True))
+    rc, _, e = t.run("list", "wifi")
+    t.is_("list with an ITEM: ERROR 019, rc 2", (rc, e.startswith("ERROR 019")), (2, True))
+    rc, _, e = t.run("build", "-o")
+    t.is_("-o with no FILE: ERROR 018, rc 2", (rc, e.startswith("ERROR 018")), (2, True))
+
+
+def t_config(t: T) -> None:
+    rc, o, _ = t.run("--create-config")
+    t.is_("--create-config: the defaults on stdout", (rc, 'ID_PREFIX="local.my-mobileconfig"' in o), (0, True))
+    target = t.p("new.conf")
+    rc, _, _ = t.run("--create-config", target)
+    rc2, _, e2 = t.run("--create-config", target)
+    t.is_("--create-config FILE writes it; a second run refuses it (ERROR 015)",
+          (rc, os.path.isfile(target), rc2, e2.startswith("ERROR 015")), (0, True, 1, True))
+    t.write("conf", 'NOPE="1"\n')
+    rc, _, e = t.run("list")
+    t.is_("a key the tool has not: ERROR 014, named", (rc, e.startswith("ERROR 014") and "NOPE" in e), (1, True))
+    t.write("conf", "SKIP_SSIDS=Office\n")
+    rc, _, e = t.run("list")
+    t.is_("a line that is no KEY=\"value\": ERROR 002 with its line", (rc, e.startswith("ERROR 002") and ":1:" in e),
+          (1, True))
+    t.write("conf", 'SKIP_SSIDS="Office;Guest Net"\n')
+    t.nets("HomeNet", "Office", "Guest Net")
+    rc, o, _ = t.run("list")
+    t.is_("SKIP_SSIDS: those networks not listed, and named", (rc, "wifi:Office" in o, "wifi:Guest Net" in o,
+          " >>> not listed: Office, Guest Net (SKIP_SSIDS)" in o), (0, False, False, True))
+    other = t.write("other.conf", 'SKIP_SSIDS="HomeNet"\n')
+    rc, o, _ = t.run("--config", other, "list")
+    t.is_("--config FILE replaces the search", (rc, "wifi:HomeNet" in o, "wifi:Office" in o), (0, False, True))
+
+
+def t_site(t: T) -> None:
+    os.makedirs(t.p("main"))
+    t.site(MY_HOME=t.p("main"))
+    t.my_mail([])
+    rc, o, _ = t.run("list")
+    t.is_("site.conf's MY_HOME: its accounts -- my-mail gets --home MY_HOME, the header names its user",
+          (rc, open(t.p("my-mail.args")).read().strip(), "accounts of main:" in o),
+          (0, f"apple-mail --json --home {t.p('main')}", True))
+    os.remove(t.p("site.conf"))
+    rc, o, _ = t.run("list")
+    t.is_("no site.conf: $HOME's accounts", (rc, "accounts of home:" in o), (0, True))
+    os.symlink(t.p("nowhere"), t.p("site.conf"))
+    rc, _, e = t.run("list")
+    t.is_("ADVERSARIAL: site.conf a link to nothing: ERROR 011, not $HOME's accounts quietly",
+          (rc, e.startswith("ERROR 011")), (1, True))
+
+
+def t_records(t: T) -> None:
+    try:
+        Mail("x@example.org", None, "imap.example.org", 993, True, True, None, None, (), ())
+        t.bad("a Mail without an SMTP server: no AssertionError")
+    except AssertionError:
+        t.ok("records: a Mail without an SMTP server cannot exist")
+    t.is_("selector: one spelling per kind",
+          [selector(Wifi("Home")), selector(Dav("carddav", "dav.example.org", 443, True, "me", None))],
+          ["wifi:Home", "carddav:me"])
+
+
+def t_wifi_parse(t: T) -> None:
+    t.write("nets", "Preferred networks on en0:\n\tHomeNet\n\tCafe Free WiFi\n    Spaced\n\n\tHomeNet\n")
+    rc, o, _ = t.run("list")
+    t.is_("wifi: the header skipped, a tab-led SSID, one with spaces, a space-led one, a repeat once",
+          (rc, [ln.split(None, 1)[1] for ln in o.splitlines() if "wifi:" in ln]),
+          (0, ["wifi:HomeNet", "wifi:Cafe Free WiFi", "wifi:Spaced"]))
+    rc, _, e = t.run("--interface", "en9", "list")
+    t.is_("--interface naming no Wi-Fi one: ERROR 020", (rc, e.startswith("ERROR 020")), (1, True))
+    t.write("ports", "\nHardware Port: Ethernet\nDevice: en1\n")
+    rc, o, _ = t.run("list")
+    t.is_("no Wi-Fi interface: no network, said -- the accounts still listed",
+          (rc, listed(o), " >>> wifi: no Wi-Fi interface" in o), (0, list[list[str]](), True))
+
+
+def t_mail_parse(t: T) -> None:
+    t.my_mail([mail_account(), ON_MY_MAC, mail_account(uuid="C3", address="nosmtp@example.org", smtp=[]),
+               mail_account(uuid="D4", address="icloud@example.com", imap={"host": None, "port": None,
+                                                                           "ssl": None, "ssl_direct": None,
+                                                                           "auth": None})])
+    rc, o, _ = t.run("list")
+    t.is_("mail: one account, its 2 enabled aliases (not the disabled one), its 2 SMTP servers in my-mail's order",
+          (rc, "   3  mail:me@example.org  imap.example.org:993 ssl; 2 aliases; "
+               "SMTP smtp.example.org:587, mx2.example.net:465" in o), (0, True))
+    t.is_("mail: no incoming server, no SMTP, no IMAP host -- each left out and named",
+          (" >>> mail: On My Mac left out (On My Device: no incoming server)" in o,
+           " >>> mail: nosmtp@example.org left out (no SMTP server)" in o,
+           " >>> mail: icloud@example.com left out (no incoming server's host)" in o), (True, True, True))
+    found = parse_mail(json.dumps([mail_account()]))
+    m = cast(Mail, found.items[0])
+    t.is_("mail: the record -- user is my-mail's user, never the address; smtp[0] the IMAP account's",
+          (m.user, m.aliases, m.smtp[0].host, m.smtp[1].identity), ("me-login", ("a@example.org", "b@example.net"),
+                                                                    "smtp.example.org", "b@example.net"))
+    t.my_mail([], rc=1)
+    rc, _, e = t.run("list")
+    t.is_("my-mail failing: ERROR 007 with its own message", (rc, e.startswith("ERROR 007") and "ERROR 315" in e),
+          (1, True))
+    t.write("bin/my-mail", "#!/bin/dash\necho not json\n", 0o755)
+    rc, _, e = t.run("list")
+    t.is_("my-mail giving no JSON: ERROR 021", (rc, e.startswith("ERROR 021")), (1, True))
+
+
+def t_mail_missing(t: T) -> None:
+    rc, o, _ = t.run("list")
+    t.is_("ADVERSARIAL: no my-mail on PATH -- Wi-Fi still listed, the mail part named with where my-mail is",
+          (rc, "wifi:HomeNet" in o, " >>> mail: my-mail is not installed -- the mail part needs my-mail (https://" in o),
+          (0, True, True))
+    rc, _, e = t.run("build", "mail:me@example.org", "-o", t.p("x.mobileconfig"))
+    t.is_("build mail:<ADDRESS> without my-mail: ERROR 004, nothing written",
+          (rc, e.startswith("ERROR 004"), os.path.exists(t.p("x.mobileconfig"))), (1, True, False))
+
+
+def t_dav_read(t: T) -> None:
+    accounts_db(t, [
+        (1, "com.apple.account.CardDAV", None, 1, None, {"Hostname": "dav.example.org", "PortNumber": 443,
+                                                        "useSSL": True, "userName": "me",
+                                                        "AccountURL": "https://dav.example.org/me/"}),
+        (2, "com.apple.account.CalDAV", None, 1, "me", {"Hostname": "cal.example.org", "PortNumber": 8443,
+                                                       "SSLEnabled": True}),
+        (3, "com.apple.account.AppleAccount", None, 1, "id@example.com", {}),
+        (4, "com.apple.account.CalDAV", 3, 1, "id@example.com", {"Hostname": "caldav.icloud.example"}),
+        (5, "com.apple.account.CardDAV", None, 0, "old", {"Hostname": "old.example.org"}),
+        (6, "com.apple.account.CalDAV", None, 1, None, {"Hostname": "nouser.example.org"})])
+    rc, o, _ = t.run("list")
+    t.is_("dav: CardDAV (user from userName) and CalDAV (from ZUSERNAME), CardDAV first",
+          (rc, [x for x in listed(o) if "dav:" in x[0]]),
+          (0, [["carddav:me", "dav.example.org:443"], ["caldav:me", "cal.example.org:8443"]]))
+    t.is_("dav: an Apple ID's child, an inactive one, one with no user -- left out and counted",
+          " >>> carddav, caldav: not listed: 1 of an Apple ID (its Apple ID brings them), 1 inactive, "
+          "1 without a host or user" in o, True)
+    t.is_("dav: unarchive reads an NSKeyedArchiver dict, a list and $null",
+          unarchive(plistlib.dumps({"$archiver": "NSKeyedArchiver", "$top": {"root": plistlib.UID(1)},
+                                    "$objects": ["$null", {"NS.keys": [plistlib.UID(2)],
+                                                           "NS.objects": [plistlib.UID(3)]},
+                                                 "k", {"NS.objects": [plistlib.UID(4), plistlib.UID(0)]}, "v"]},
+                                   fmt=plistlib.FMT_BINARY)),
+          {"k": ["v", None]})
+    os.chmod(t.p("home", "Library", "Accounts"), 0)
+    try:
+        rc, _, e = t.run("list")
+    finally:
+        os.chmod(t.p("home", "Library", "Accounts"), 0o755)
+    t.is_("dav: Library/Accounts unreadable: ERROR 006, named", (rc, e.startswith("ERROR 006") and "Accounts" in e),
+          (1, True))
+
+
+def t_items(t: T) -> None:
+    items: list[Item] = [Wifi("A"), Wifi("B"), Wifi("C"),
+                         cast(Mail, parse_mail(json.dumps([mail_account()])).items[0]),
+                         Dav("carddav", "dav.example.org", 443, True, "me", None)]
+    t.is_("items: 2-3 MAIL:ME@example.org -- a range and a selector, case-insensitive, in list's order",
+          [selector(i) for i in parse_items(["MAIL:ME@example.org", "2-3"], items)],
+          ["wifi:B", "wifi:C", "mail:me@example.org"])
+    t.is_("items: a kind, all", ([selector(i) for i in parse_items(["carddav"], items)],
+                                 len(parse_items(["all"], items))), (["carddav:me"], 5))
+    for words, want in ((["6"], "no item 6 -- the items are 1-5"), (["wifi:Z"], "no network wifi:Z"),
+                        (["mail:x@example.org"], "no mail account mail:x@example.org"), (["bogus"], "no item bogus")):
+        try:
+            parse_items(words, items)
+            t.bad(f"items: {words} gave no error")
+        except Err as e:
+            t.is_(f"items: {words} -- ERROR 004, named", (e.code, e.msg.startswith(want)), ("004", True))
+
+
+def t_build_wifi(t: T) -> None:
+    t.nets("HomeNet", "Office", "Train", "Lab")
+    t.key("HomeNet", "pw-home-1")
+    t.key("Office", "pw-office-2")
+    t.key("Lab", "pw-lab-3", "System")
+    out1 = t.p("a.mobileconfig")
+    rc, o, e = t.run("-D", "build", "wifi", "-o", out1)
+    prof = t.profile(out1) if os.path.exists(out1) else {}
+    t.is_("build wifi: the networks with a password, the login keychain then System, the one without skipped",
+          (rc, ssids_in(prof) if prof else None, " >>> wifi: 3 of 4 networks [login 2, System 1]" in o,
+           "     > skipped Train (no readable password" in o), (0, ["HomeNet", "Office", "Lab"], True, True))
+    p0 = cast(dict[str, object], cast(list[object], prof["PayloadContent"])[0]) if prof else {}
+    t.is_("build wifi: today's keys, the password in, the identifier <ID_PREFIX>.wifi.<SSID>",
+          {k: p0.get(k) for k in ("PayloadType", "PayloadVersion", "PayloadIdentifier", "SSID_STR", "Password",
+                                  "EncryptionType", "AutoJoin", "HIDDEN_NETWORK", "PayloadDisplayName")},
+          {"PayloadType": "com.apple.wifi.managed", "PayloadVersion": 1,
+           "PayloadIdentifier": "local.my-mobileconfig.wifi.HomeNet", "SSID_STR": "HomeNet", "Password": "pw-home-1",
+           "EncryptionType": "Any", "AutoJoin": True, "HIDDEN_NETWORK": False, "PayloadDisplayName": "Wi-Fi HomeNet"})
+    t.is_("build: the profile's own keys", {k: prof.get(k) for k in ("PayloadType", "PayloadIdentifier",
+                                                                     "PayloadDisplayName", "PayloadRemovalDisallowed")},
+          {"PayloadType": "Configuration", "PayloadIdentifier": "local.my-mobileconfig",
+           "PayloadDisplayName": "From Test Mac", "PayloadRemovalDisallowed": False})
+    t.is_("ADVERSARIAL: -D names each password's length, never a password, on stdout or stderr",
+          (any(pw in o + e for pw in ("pw-home-1", "pw-office-2", "pw-lab-3")), "[password: 9 chars, login keychain]" in e),
+          (False, True))
+    t.is_("build: the file 0600, not at a terminal the rm printed",
+          (os.stat(out1).st_mode & 0o777, f"     > once installed: rm {out1}" in o), (0o600, True))
+    out2 = t.p("b.mobileconfig")
+    t.run("build", "wifi:HomeNet", "-o", out2)
+    p2 = cast(dict[str, object], cast(list[object], t.profile(out2)["PayloadContent"])[0])
+    t.is_("build: a rebuild gives the same UUIDs -- installing it replaces, it does not add",
+          (p2["PayloadUUID"], t.profile(out2)["PayloadUUID"]), (p0.get("PayloadUUID"), prof.get("PayloadUUID")))
+
+
+def t_build_refuse(t: T) -> None:
+    out1 = t.write("exists.mobileconfig", "mine\n")
+    rc, _, e = t.run("build", "wifi", "-o", out1)
+    t.is_("build -o an existing FILE: ERROR 005, the file untouched, no password read",
+          (rc, e.startswith("ERROR 005"), open(out1).read(), os.path.exists(t.p("security.calls"))),
+          (1, True, "mine\n", False))
+    rc, _, e = t.run("build")
+    t.is_("build with no ITEM, not at a terminal: ERROR 003", (rc, e.startswith("ERROR 003")), (1, True))
+    t.my_mail([mail_account()])
+    rc, _, e = t.run("build", "wifi", "mail:me@example.org", "-o", t.p("x.mobileconfig"))
+    t.is_("build mail:<ADDRESS>: ERROR 009 (not built yet), no password read, nothing written",
+          (rc, e.startswith("ERROR 009"), os.path.exists(t.p("security.calls")), os.path.exists(t.p("x.mobileconfig"))),
+          (1, True, False, False))
+    rc, _, e = t.run("build", "wifi", "-o", t.p("y.mobileconfig"))
+    t.is_("build: no network with a readable password: ERROR 010, nothing written",
+          (rc, e.startswith("ERROR 010"), os.path.exists(t.p("y.mobileconfig"))), (1, True, False))
+    t.key("HomeNet", "pw")
+    t.write("sys/plutil", "#!/bin/dash\necho 'planted: not a plist'\nexit 1\n", 0o755)
+    rc, _, e = t.run("build", "wifi", "-o", t.p("z.mobileconfig"))
+    t.is_("build: plutil refusing it -- ERROR 008, the .part (passwords) removed, nothing written",
+          (rc, e.startswith("ERROR 008"), os.listdir(t.root).count("z.mobileconfig.part"),
+           os.path.exists(t.p("z.mobileconfig"))), (1, True, 0, False))
+
+
+def t_write_mode(t: T) -> None:
+    t.key("HomeNet", "pw")
+    rc, o, _ = t.run("build", "wifi")
+    path = written(o)
+    t.is_("build with no -o: <ComputerName>.mobileconfig in a new folder of TMPDIR, 0700, the file 0600",
+          (rc, os.path.basename(path), os.path.dirname(os.path.dirname(path)) == t.p("tmp"),
+           os.stat(os.path.dirname(path)).st_mode & 0o777 if path else None,
+           os.stat(path).st_mode & 0o777 if path else None), (0, "Test Mac.mobileconfig", True, 0o700, 0o600))
+    t.is_("...and the rm names the folder", f"     > once installed: rm -r {os.path.dirname(path)}" in o, True)
+
+
+def t_pick(t: T) -> None:
+    t.key("HomeNet", "pw1")
+    t.key("Office", "pw2")
+    t.my_mail([mail_account()])
+    rc, o, _ = t.run("build", "-o", t.p("a.mobileconfig"), plant="tty", stdin="2\n3\nq\nn\n")
+    t.is_("pick: the proposal is every network; 2 toggles Office off; mail refused (not built yet); q writes",
+          (rc, "|   [x]    1  wifi:HomeNet" in o, "|   [ ]    2  wifi:Office" in o,
+           "| mail:me@example.org: not built yet" in o,
+           ssids_in(t.profile(t.p("a.mobileconfig"))) if rc == 0 else None), (0, True, True, True, ["HomeNet"]))
+    rc, o, _ = t.run("build", "-o", t.p("b.mobileconfig"), plant="tty", stdin="Q\n")
+    t.is_("pick: Q with the proposal unchanged quits at once -- nothing written, rc 0",
+          (rc, "discard" in o, " >>> cancelled -- nothing written" in o, os.path.exists(t.p("b.mobileconfig"))),
+          (0, False, True, False))
+    rc, o, _ = t.run("build", "-o", t.p("b.mobileconfig"), plant="tty", stdin="1-2\n2\nQ\nn\nQ\ny\n")
+    t.is_("pick: Q asks with the real count of changes (1-2 off, 2 on again: 1), n reads on, Q y cancels",
+          (rc, "discard 1 change and quit? (y/n)" in o, " >>> cancelled -- nothing written" in o,
+           os.path.exists(t.p("b.mobileconfig"))), (0, True, True, False))
+    rc, o, _ = t.run("build", "-o", t.p("c.mobileconfig"), plant="tty", stdin="all\nq\no\nq\nn\n")
+    t.is_("pick: all toggles off what is picked; q with nothing picked says so; o takes the proposal again",
+          (rc, "| nothing is picked" in o,
+           ssids_in(t.profile(t.p("c.mobileconfig"))) if rc == 0 else o), (0, True, ["HomeNet", "Office"]))
+    ed = t.write("bin/ed.sh", '#!/bin/dash\nprintf "# a comment\\nwifi:office\\n" > "$1"\n', 0o755)
+    rc, o, _ = t.run("build", "-o", t.p("d.mobileconfig"), plant="tty", stdin="e\nq\nn\n", env={"EDITOR": ed})
+    t.is_("pick: e -- the ITEM lines saved in $EDITOR are the choice",
+          (rc, ssids_in(t.profile(t.p("d.mobileconfig"))) if rc == 0 else o), (0, ["Office"]))
+
+
+def t_remove(t: T) -> None:
+    t.key("HomeNet", "pw1")
+    rc, o, _ = t.run("build", "wifi", plant="tty", stdin="y\n")
+    path = written(o)
+    t.is_("remove: y at a terminal removes the profile and its folder [rm]",
+          (rc, bool(path), os.path.exists(os.path.dirname(path)), f" >>> removed {os.path.dirname(path)} [rm]" in o),
+          (0, True, False, True))
+    rc, o, _ = t.run("build", "wifi", plant="tty", stdin="n\n")
+    path = written(o)
+    t.is_("remove: n keeps it and prints the rm", (rc, os.path.exists(path), f"once installed: rm -r " in o),
+          (0, True, True))
+
+
+def t_interrupt(t: T) -> None:
+    import time
+    p = t.proc(["build"], plant="tty", stdin=True)
+    assert p.stdout is not None and p.stderr is not None
+    got = b""
+    deadline = time.time() + 20
+    while b" > " not in got and time.time() < deadline:
+        chunk = os.read(p.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        got += chunk
+    p.send_signal(signal.SIGINT)
+    o, e = p.communicate(timeout=20)
+    if p.stdin is not None and not p.stdin.closed:
+        p.stdin.close()
+    es = e.decode(errors="replace")
+    t.is_("Ctrl-C at the pick: rc 130, one line naming where, no traceback, nothing written",
+          (p.returncode, "interrupted (Ctrl-C) while asking what goes into the profile" in es, "Traceback" in es,
+           (got + o).count(b"written to")), (130, True, False, 0))
+
+
+def t_unexpected(t: T) -> None:
+    rc, _, e = t.run("list", plant="boom")
+    m = re.search(r"the trace is in (\S+)", e)
+    t.is_("an unexpected error: rc 70, one ERROR 027 line, the trace in a file of the site's LOG_BASE_DIR or TMPDIR",
+          (rc, e.startswith("ERROR 027") and "ZeroDivisionError" in e, e.count("\n"),
+           bool(m) and "Traceback" in open(m.group(1)).read() if m else False), (70, True, 1, True))
+
+
+TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
+    ("the suite: every test function in the run list once, every title unique", t_suite_guard),
+    ("--run-tests --list and --titles: the runner my-rollout's commit gate calls", t_runner),
+    ("--help, --version, a bad option, list with an ITEM, -o with no FILE", t_face),
+    ("config: --create-config, an unknown key, a bad line, SKIP_SSIDS, --config", t_config),
+    ("site.conf: MY_HOME's accounts; none: $HOME's; a link to nothing an error", t_site),
+    ("records: a Mail needs an SMTP server; one selector spelling", t_records),
+    ("wifi: networksetup's list parsed; a wrong --interface; no Wi-Fi interface", t_wifi_parse),
+    ("mail: my-mail's JSON -- aliases, SMTP servers, the accounts left out; my-mail failing", t_mail_parse),
+    ("mail: no my-mail -- Wi-Fi still listed, the mail part named", t_mail_missing),
+    ("dav: Accounts4.sqlite's CardDAV and CalDAV; children, inactive, unreadable", t_dav_read),
+    ("items: numbers, ranges, kinds, selectors, all; ERROR 004", t_items),
+    ("build wifi: the payloads, the keychains, no password shown, stable UUIDs", t_build_wifi),
+    ("build: an existing -o, no ITEM off a terminal, mail not built yet, no password, plutil refusing", t_build_refuse),
+    ("build: the default folder 0700, the file 0600", t_write_mode),
+    ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),
+    ("remove: y removes the profile and its folder, n keeps it", t_remove),
+    ("Ctrl-C at the pick: rc 130, one line, no traceback", t_interrupt),
+    ("an unexpected error: rc 70, the trace in a file", t_unexpected),
+)
+
+
+RT_PICK: Final = "MY_MOBILECONFIG_TEST_PICK"   # set in a block's process: its tests, `<K>:<place in TESTS>,...`
+
+
+def cmd_run_tests(vargs: list[str]) -> int:
+    if vargs[:1] == ["--list"]:
+        if len(vargs) > 1:
+            err("022", f"--run-tests --list takes no argument, got {len(vargs) - 1}", 2)
+        sys.stdout.write("".join(f"{title}\t{fn.__name__}\n" for title, fn in TESTS))
+        return 0
+    if vargs[:1] == ["--titles"]:
+        if len(vargs) != 2:
+            err("023", f"--run-tests --titles takes one FILE of test titles, got {len(vargs) - 1}", 2)
+        return run_tests_titles(vargs[1])
+    filt = vargs[0] if vargs else ""
+    places = [i for i, (title, _) in enumerate(TESTS) if filt in title]
+    if not places:
+        err("024", f"--run-tests: no test title contains '{filt}'")
+    return run_tests(places)
+
+
+def run_tests_titles(path: str) -> int:
+    """`--run-tests --titles FILE`: exactly the tests whose titles FILE lists, one per line. A title the run
+    list does not hold is said, and the run fails: a gate never passes on a test it did not run."""
+    try:
+        with open(path, errors="replace") as fh:
+            want = [ln.rstrip("\n") for ln in fh if ln.strip()]
+    except OSError as e:
+        err("025", f"--run-tests --titles: '{path}' cannot be read ({e.strerror}) -- name a file of test "
+                   f"titles, one per line")
+    place = {title: i for i, (title, _) in reversed(list(enumerate(TESTS)))}
+    unknown = [x for x in want if x not in place]
+    rc = run_tests(list(dict.fromkeys(place[x] for x in want if x in place)))
+    if unknown:
+        sys.stdout.write(f" >>> --titles: {len(unknown)} title(s) name no test of the run list -- "
+                         f"{'; '.join(repr(x) for x in unknown[:3])}\n")
+        return 1
+    return rc
+
+
+def run_tests(places: list[int]) -> int:
+    """TAP: the plan first, then `ok K - title` / `not ok K - title` as each test ends, K its number in the
+    selection PLACES. The tests are dealt round-robin into blocks run in parallel, one process and temp root
+    each; the rest of a block's output is printed in one piece when it ends."""
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    if RT_PICK in os.environ:
+        return run_block([(int(k), int(i)) for k, i in (x.split(":") for x in os.environ[RT_PICK].split(","))])
+    sys.stdout.write(f"1..{len(places)}\n")
+    sys.stdout.flush()
+    v = sys.version_info
+    if not places:
+        sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): 0 passed, 0 failed [0 test(s)]\n")
+        return 0
+    nblk = max(1, min(len(places), os.cpu_count() or 2))
+    picks = [",".join(f"{j + 1}:{places[j]}" for j in range(b, len(places), nblk)) for b in range(nblk)]
+    procs = [subprocess.Popen([sys.executable, "-I", "-S", "-B", os.path.realpath(__file__), "--run-tests"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              env={**os.environ, RT_PICK: pick}, text=True) for pick in picks]
+    lock = threading.Lock()
+    tap = re.compile(r"(not )?ok \d+ - ")
+    outs: list[list[str]] = [[] for _ in procs]
+
+    def pump(p: subprocess.Popen[str], got: list[str]) -> None:
+        assert p.stdout is not None
+        for ln in p.stdout:
+            got.append(ln)
+            if tap.match(ln):
+                with lock:
+                    sys.stdout.write(ln)
+                    sys.stdout.flush()
+        p.wait()
+    pumps = [threading.Thread(target=pump, args=(p, got), daemon=True) for p, got in zip(procs, outs)]
+    for th in pumps:
+        th.start()
+    passed = failed = 0
+    for pick_, p, th, got in zip(picks, procs, pumps, outs):
+        th.join()
+        with lock:
+            sys.stdout.write(f"\n >>> tests {pick_}\n" + "".join(ln for ln in got if not tap.match(ln)))
+            sys.stdout.flush()
+        m = re.search(r"^ >>> block: (\d+) passed, (\d+) failed$", "".join(got), re.MULTILINE)
+        if m is None:
+            sys.stdout.write(f"  FAIL block {pick_} ended without its summary [rc {p.returncode}]\n")
+            failed += 1
+        else:
+            passed, failed = passed + int(m.group(1)), failed + int(m.group(2))
+    sys.stdout.write(f" >>> self-test (python {v.major}.{v.minor}.{v.micro}): {passed} passed, {failed} failed "
+                     f"[{len(places)} test(s) in {nblk} block(s)]\n")
+    return 0 if failed == 0 else 1
+
+
+def run_block(picks: list[tuple[int, int]]) -> int:
+    """One block: each (K, place in TESTS) of PICKS as test number K, in a temp root of its own."""
+    top = os.path.realpath(tempfile.mkdtemp(prefix=f"{NAME}-tests."))
+    t = T()
+    try:
+        for k, i in picks:
+            title, fn = TESTS[i]
+            sys.stdout.write(f"== {title}\n")
+            bad = t.failed
+            t.setup(os.path.join(top, str(k)))
+            try:
+                fn(t)
+            except Exception as e:       # a crashing test is a failure, not the end
+                t.bad(f"the test crashed: {type(e).__name__}: {e}")
+            sys.stdout.write(f"{'ok' if t.failed == bad else 'not ok'} {k} - {title}\n")
+            sys.stdout.flush()
+    finally:
+        shutil.rmtree(top, ignore_errors=True)
+    sys.stdout.write(f" >>> block: {t.passed} passed, {t.failed} failed\n")
+    return 0 if t.failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

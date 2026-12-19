@@ -1,0 +1,5 @@
+# <definition>	<test title>	<the case>: a test the gate cannot see a definition depends on
+launcher	--help, --version, a bad option, list with an ITEM, -o with no FILE	the face every run passes through: _main's option loop, USAGE, version_string
+launcher	an unexpected error: rc 70, the trace in a file	main's except Exception, internal_error's trace file
+launcher	Ctrl-C at the pick: rc 130, one line, no traceback	main's except KeyboardInterrupt and PHASE
+LOADER	--help, --version, a bad option, list with an ITEM, -o with no FILE	every test runs the tool through the loader and test_plant
