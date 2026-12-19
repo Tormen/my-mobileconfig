@@ -9,8 +9,7 @@ already knows.
 
 `list` shows four kinds: `wifi` (each remembered network), `mail` (a Mail.app account: its address, its aliases,
 its incoming and its outgoing servers), `carddav` and `caldav`. This version writes Wi-Fi networks only: a mail,
-CardDAV or CalDAV item is listed but refused by `build` (ERROR 009) until Apple's payload keys for them are
-confirmed. The accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user
+CardDAV or CalDAV item is listed but refused by `build` (ERROR 009) until a later version writes it. The accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user
 running it. `my-mobileconfig -h` has the options and the pick's keys.
 
 **The profile holds its passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
@@ -32,6 +31,40 @@ Configuration (`--create-config` writes one; searched as every my-* tool's):
     SKIP_SSIDS="Guest-Free;eduroam"     networks never exported, ';'-separated
 
 ## Learned
+
+### 2026-12-19 19:41  #FROM:https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.mail.managed.yaml
+
+Apple's schema for the mail payload (`com.apple.mail.managed`, several allowed in one profile):
+- Required: `EmailAccountType` (`EmailTypeIMAP` or `EmailTypePOP`), `IncomingMailServerHostName`,
+  `IncomingMailServerAuthentication`, `OutgoingMailServerHostName`, `OutgoingMailServerAuthentication`; an
+  authentication is one of `EmailAuthNone`, `EmailAuthPassword`, `EmailAuthCRAMMD5`, `EmailAuthNTLM`,
+  `EmailAuthHTTPMD5`.
+- `EmailAddress` is ONE string ("If this string isn't present in the payload, the device prompts the user"), and
+  there is one set of `OutgoingMailServer*` keys: a payload carries no aliases and no second SMTP server.
+- Also `EmailAccountName`, `EmailAccountDescription`, `Incoming`/`OutgoingMailServerPortNumber`, `-UseSSL` (default
+  false), `-Username`, and `IncomingPassword` / `OutgoingPassword` -- "Only use this in encrypted profiles".
+  `OutgoingPasswordSameAsIncomingPassword` prompts once, on an interactive install only.
+
+### 2026-12-19 19:41  #FROM:https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.carddav.account.yaml
+
+`com.apple.carddav.account`: `CardDAVHostName` (required), `CardDAVPort`, `CardDAVUseSSL`, `CardDAVUsername`,
+`CardDAVPrincipalURL`, `CardDAVAccountDescription`, `CardDAVPassword` ("Only use this in encrypted profiles").
+
+### 2026-12-19 19:41  #FROM:https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.caldav.account.yaml
+
+`com.apple.caldav.account`: the same keys with the `CalDAV` prefix, `CalDAVHostName` required, `CalDAVPassword`
+with the same note.
+
+### 2026-12-19 19:41  #FROM:https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.wifi.managed.yaml
+
+`com.apple.wifi.managed`: every key this version writes exists -- `SSID_STR`, `Password`, `EncryptionType`,
+`AutoJoin`, `HIDDEN_NETWORK`. `EncryptionType` `Any` allows WPA, WPA2, WPA3 and WEP.
+
+### 2026-12-19 19:41  #FROM:https://developer.apple.com/documentation/devicemanagement/mail
+
+Nothing: a JavaScript shell of 40 words, the content loads by script. So were `.../carddav`, `.../caldav` and
+`.../wifi`, read at the same minute. None of the eight pages read says how long iOS keeps a downloaded, uninstalled
+profile, or what Settings > General > VPN & Device Management shows of a password.
 
 ### 2026-12-19 19:30  #FROM:,rollout/2026-12-19_173552_my-mobileconfig_keychain-items-look-horse/horse.me.log@182974dd79
 
