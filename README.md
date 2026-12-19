@@ -2,6 +2,21 @@
 
 ## Learned
 
+### 2026-12-19 17:37  #FROM:,rollout/2026-12-19_153433_my-mobileconfig_keychain-look-horse/horse.me.log@d81900c760
+
+`security find-internet-password` / `find-generic-password` asked for ATTRIBUTES only (no `-w`), as the user, on a
+Mac running macOS 26.5.1, for the 14 active mail, CardDAV and CalDAV accounts that have no parent account:
+
+- By host and user, as an internet password: found for 1 of 14 -- an SMTP account of Mail's, in
+  `System.keychain` (protocol `smtp`), not the login keychain.
+- As a generic password by the user name alone: an item in the login keychain for 5 (one CalDAV, one CardDAV, one
+  SMTP, two IMAP). Which item that is stays unknown: the lookup printed no service, and a match by user name alone
+  can be another program's item -- one IMAP account's user name also matched a file-share (`smb`) internet item.
+- Nothing by any of the four lookups for 8: four SMTP and two IMAP accounts of Mail's, and the IMAP and SMTP
+  account added in System Settings.
+- So most accounts' passwords are not in a file keychain under their host and user: `find-internet-password -s
+  <host> -a <user>` alone would give one password in 14.
+
 ### 2026-12-19 13:55  #FROM:,rollout/2026-12-18_155653_my-mobileconfig_accounts-keys-look-horse/horse.me.log@fa5b8e1fdd
 
 A probe of `~/Library/Accounts/Accounts4.sqlite`, Mail's `MailData` folder and Mail's preferences on a Mac
