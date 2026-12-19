@@ -33,6 +33,14 @@ Configuration (`--create-config` writes one; searched as every my-* tool's):
 
 ## Learned
 
+### 2026-12-19 18:20  #FROM:,rollout/2026-12-19_180110_my-mobileconfig_mail-vs-my-mail-horse/horse.me.log@c297049bf4
+
+`my-mail apple-mail --json` (my-mail v0.33) against `my-mobileconfig list` (0.1), on a Mac running macOS 26.5.1:
+
+- my-mail: 7 accounts. list: 5 of them as mail items, 2 left out with a reason ("On My Device": no incoming server;
+  an IMAP account with no address). None was missing, and list showed none that my-mail did not.
+- 3 of the 5 listed accounts are switched off in Mail (`enabled` false). list does not show that yet.
+
 ### 2026-12-19 17:37  #FROM:,rollout/2026-12-19_153433_my-mobileconfig_keychain-look-horse/horse.me.log@d81900c760
 
 `security find-internet-password` / `find-generic-password` asked for ATTRIBUTES only (no `-w`), as the user, on a
