@@ -33,6 +33,22 @@ Configuration (`--create-config` writes one; searched as every my-* tool's):
 
 ## Learned
 
+### 2026-12-19 19:30  #FROM:,rollout/2026-12-19_173552_my-mobileconfig_keychain-items-look-horse/horse.me.log@182974dd79
+
+`security dump-keychain` (attributes only, no `-d`) of the login keychain (380 items) and `System.keychain` (144),
+as the user, on a Mac running macOS 26.5.1, matched against the same 14 accounts by user (`acct`), host (`srvr`,
+`svce`) and the account's identifier (in `svce`, `acct`, `labl`):
+- No item names an account's identifier, and none is the account's own: macOS' Internet Accounts keep these
+  passwords outside the two file keychains `security` reads (where instead is my guess: the data-protection
+  keychain, unproven).
+- What did match belongs to other programs: for the CalDAV and the CardDAV account a generic item of BusyCal's and
+  of BusyContacts' (service `BusyCal - <host> (<user>)`, same host and user); for one SMTP account an internet item
+  `smtp` labelled `CCC: <host>` in `System.keychain` -- Carbon Copy Cloner's by its label, and bb8c8b's one hit by
+  host and user. By user name alone: BusyContacts' items of other hosts, smb, ssh, vnc and ftps shares, Claude
+  Code's item (22 for one IMAP account whose user name is a common one).
+- So no account's password comes from the keychain as the account's own; at most 3 of 14 from another program's
+  copy.
+
 ### 2026-12-19 18:20  #FROM:,rollout/2026-12-19_180110_my-mobileconfig_mail-vs-my-mail-horse/horse.me.log@c297049bf4
 
 `my-mail apple-mail --json` (my-mail v0.33) against `my-mobileconfig list` (0.1), on a Mac running macOS 26.5.1:
