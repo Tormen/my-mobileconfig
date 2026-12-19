@@ -1,5 +1,36 @@
 # my-mobileconfig
 
+An Apple configuration profile from this Mac: one `.mobileconfig` that sets up an iPhone or iPad with what the Mac
+already knows.
+
+    my-mobileconfig list          what could go into a profile, numbered
+    my-mobileconfig               at a terminal: pick, then write
+    my-mobileconfig build wifi    every remembered Wi-Fi network, its password included
+
+`list` shows four kinds: `wifi` (each remembered network), `mail` (a Mail.app account: its address, its aliases,
+its incoming and its outgoing servers), `carddav` and `caldav`. This version writes Wi-Fi networks only: a mail,
+CardDAV or CalDAV item is listed but refused by `build` (ERROR 009) until Apple's payload keys for them are
+confirmed. The accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user
+running it. `my-mobileconfig -h` has the options and the pick's keys.
+
+**The profile holds its passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
+the phone, never mail it or put it in a cloud folder; install it there (Settings, "Profile Downloaded"); then
+delete it -- at a terminal my-mobileconfig asks and removes it (`rm`, not the Trash), else it prints the `rm`.
+Every build carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before,
+together with every network it brought.
+
+Passwords are read from the keychain at build, the login keychain first, then the System keychain; macOS asks once
+per item. A network without a readable password is left out, and named.
+
+**Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part (not public yet): its
+`apple-mail --json` lists the Mac's Mail.app accounts. Without it Wi-Fi, CardDAV and CalDAV are still listed, and
+the mail part says my-mail is missing.
+
+Configuration (`--create-config` writes one; searched as every my-* tool's):
+
+    ID_PREFIX="local.my-mobileconfig"   the profile's identifier; a payload's is <ID_PREFIX>.<kind>.<name>
+    SKIP_SSIDS="Guest-Free;eduroam"     networks never exported, ';'-separated
+
 ## Learned
 
 ### 2026-12-19 17:37  #FROM:,rollout/2026-12-19_153433_my-mobileconfig_keychain-look-horse/horse.me.log@d81900c760
