@@ -6,20 +6,27 @@ already knows.
     my-mobileconfig list          what could go into a profile, numbered
     my-mobileconfig               at a terminal: pick, then write
     my-mobileconfig build wifi    every remembered Wi-Fi network, its password included
+    my-mobileconfig build mail:me@example.org carddav
+                                  one mail account and every CardDAV account
 
 `list` shows four kinds: `wifi` (each remembered network), `mail` (a Mail.app account: its address, its aliases,
-its incoming and its outgoing servers), `carddav` and `caldav`. This version writes Wi-Fi networks only: a mail,
-CardDAV or CalDAV item is listed but refused by `build` (ERROR 009) until a later version writes it. The accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user
-running it. `my-mobileconfig -h` has the options and the pick's keys.
+its incoming and its outgoing servers; `off in Mail` when it is switched off there), `carddav` and `caldav`. The
+accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user running it. The
+pick proposes every network and no account. `my-mobileconfig -h` has the options and the pick's keys.
 
-**The profile holds its passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
+An account goes into the profile without its password: the phone asks for it at install. A mail payload holds one
+address and one outgoing server (Apple's keys, below), so `build` prints what is left to add by hand on the phone
+-- the aliases and the other SMTP servers. A server authentication with no profile key is written as a password,
+and named.
+
+**The profile holds the networks' passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
 the phone, never mail it or put it in a cloud folder; install it there (Settings, "Profile Downloaded"); then
 delete it -- at a terminal my-mobileconfig asks and removes it (`rm`, not the Trash), else it prints the `rm`.
 Every build carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before,
-together with every network it brought.
+together with every network and account it brought.
 
-Passwords are read from the keychain at build, the login keychain first, then the System keychain; macOS asks once
-per item. A network without a readable password is left out, and named.
+A network's password is read from the keychain at build, the login keychain first, then the System keychain; macOS
+asks once per item. A network without a readable password is left out, and named.
 
 **Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part (not public yet): its
 `apple-mail --json` lists the Mac's Mail.app accounts. Without it Wi-Fi, CardDAV and CalDAV are still listed, and
@@ -88,7 +95,7 @@ as the user, on a Mac running macOS 26.5.1, matched against the same 14 accounts
 
 - my-mail: 7 accounts. list: 5 of them as mail items, 2 left out with a reason ("On My Device": no incoming server;
   an IMAP account with no address). None was missing, and list showed none that my-mail did not.
-- 3 of the 5 listed accounts are switched off in Mail (`enabled` false). list does not show that yet.
+- 3 of the 5 listed accounts are switched off in Mail (`enabled` false); list marks them `off in Mail`.
 
 ### 2026-12-19 17:37  #FROM:,rollout/2026-12-19_153433_my-mobileconfig_keychain-look-horse/horse.me.log@d81900c760
 

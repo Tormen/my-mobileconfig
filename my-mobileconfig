@@ -3,8 +3,8 @@
 
 `list` shows what this Mac could put into a .mobileconfig for an iPhone or iPad:
 its remembered Wi-Fi networks, and the main user's Apple Mail accounts (as
-my-mail lists them), CardDAV and CalDAV accounts. `build` writes the profile;
-this version writes the Wi-Fi networks, the accounts' payloads follow.
+my-mail lists them), CardDAV and CalDAV accounts. `build` writes the profile:
+a network with its password, an account without one (the phone asks for it).
 Stdlib only: -I keeps PYTHONPATH and the user's site out, -S skips site.
 """
 from __future__ import annotations
@@ -278,6 +278,8 @@ class Mail:
     user: str | None
     aliases: tuple[str, ...]
     smtp: tuple[Smtp, ...]
+    protocol: Literal["IMAP", "POP"] = "IMAP"
+    off: bool = False                   # switched off in Mail: listed, marked, never proposed
 
     def __post_init__(self) -> None:
         assert self.smtp, f"a Mail without an SMTP server: {self.address}"
@@ -312,11 +314,6 @@ def selector(i: Item) -> str:
 
 def kind_of(i: Item) -> str:
     return selector(i).split(":", 1)[0]
-
-
-def buildable(i: Item) -> bool:
-    """What this version writes: Wi-Fi. The accounts' payload keys are confirmed against Apple's reference first."""
-    return isinstance(i, Wifi)
 
 
 @dataclass(frozen=True)
@@ -396,7 +393,8 @@ def parse_mail(text: str) -> Found:
                     aliases.append(ad)
         mails.append(Mail(address, text_or(a.get("full_name")), host, int_or(im.get("port")),
                           bool_or(im.get("ssl")), bool_or(im.get("ssl_direct")), text_or(im.get("auth")),
-                          text_or(a.get("user")), tuple(dict.fromkeys(aliases)), smtp))
+                          text_or(a.get("user")), tuple(dict.fromkeys(aliases)), smtp,
+                          "POP" if text_or(a.get("type")) == "POP" else "IMAP", a.get("enabled") is False))
     return Found(tuple(mails), tuple(notes))
 
 
@@ -560,15 +558,19 @@ def parse_items(words: Sequence[str], items: Sequence[Item]) -> list[Item]:
     return [i for k, i in enumerate(items) if k in picked]
 
 
+def server(host: str, port: int | None, ssl: bool | None = None) -> str:
+    """host:port, and ' ssl' when SSL is on -- one spelling for list and build."""
+    return (f"{host}:{port}" if port else host) + (" ssl" if ssl else "")
+
+
 def detail(i: Item) -> str:
     if isinstance(i, Wifi):
         return ""
     if isinstance(i, Mail):
-        hp = f"{i.imap_host}:{i.imap_port}" if i.imap_port else i.imap_host
         al = f"; {len(i.aliases)} alias{'' if len(i.aliases) == 1 else 'es'}" if i.aliases else ""
-        smtp = ", ".join(f"{s.host}:{s.port}" if s.port else s.host for s in i.smtp)
-        return f"{hp}{' ssl' if i.imap_ssl else ''}{al}; SMTP {smtp}"
-    return f"{i.host}:{i.port}" if i.port else i.host
+        smtp = ", ".join(server(s.host, s.port) for s in i.smtp)
+        return f"{server(i.imap_host, i.imap_port, i.imap_ssl)}{al}; SMTP {smtp}{'; off in Mail' if i.off else ''}"
+    return server(i.host, i.port)
 
 
 def item_lines(items: Sequence[Item], marks: Sequence[str] = ()) -> list[str]:
@@ -679,13 +681,7 @@ def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Ite
                 changed, chosen = list(items), set(want)
             else:
                 changed = parse_items(a.split(), items)
-                for i in changed:
-                    if i in chosen:
-                        chosen.discard(i)
-                    elif buildable(i):
-                        chosen.add(i)
-                    else:
-                        out(f"| {selector(i)}: not built yet -- this version writes Wi-Fi networks only")
+                chosen ^= set(changed)
         except Err as e:
             out(f"| ERROR {e.code}: {e.msg}")
             continue
@@ -709,11 +705,7 @@ def edit_choice(items: Sequence[Item], chosen: set[Item]) -> list[Item]:
             words = [ln.strip() for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
     finally:
         os.remove(path)
-    got = [i for i in items if i in set(sum((parse_one(w, items) for w in words), list[Item]()))]
-    not_yet = [selector(i) for i in got if not buildable(i)]
-    if not_yet:
-        err("009", f"not built yet: {', '.join(not_yet)} -- this version writes Wi-Fi networks only")
-    return got
+    return [i for i in items if i in set(sum((parse_one(w, items) for w in words), list[Item]()))]
 
 
 def parse_one(word: str, items: Sequence[Item]) -> list[Item]:
@@ -757,6 +749,62 @@ def wifi_payload(w: Wifi, password: str, prefix: str) -> dict[str, object]:
     return {"PayloadType": "com.apple.wifi.managed", "PayloadVersion": 1, "PayloadIdentifier": ident,
             "PayloadUUID": payload_uuid(ident), "PayloadDisplayName": f"Wi-Fi {w.ssid}", "SSID_STR": w.ssid,
             "Password": password, "EncryptionType": "Any", "AutoJoin": True, "HIDDEN_NETWORK": False}
+
+
+# Mail's AuthenticationScheme (as my-mail passes it on, lower-cased) -> a profile's mail authentication.
+EMAIL_AUTH: Final = {"password": "EmailAuthPassword", "plain": "EmailAuthPassword", "login": "EmailAuthPassword",
+                     "cram-md5": "EmailAuthCRAMMD5", "ntlm": "EmailAuthNTLM", "http-md5": "EmailAuthHTTPMD5",
+                     "none": "EmailAuthNone"}
+
+
+def email_auth(scheme: str | None, user: str | None) -> tuple[str, bool]:
+    """A server's authentication as the profile names it, and whether SCHEME was one it knows. No scheme: a
+    password when the server has a user name, none without; an unknown one: a password (build names it)."""
+    if scheme is None:
+        return ("EmailAuthPassword" if user else "EmailAuthNone"), True
+    known = EMAIL_AUTH.get(scheme.lower())
+    return known or "EmailAuthPassword", known is not None
+
+
+def some(d: dict[str, object]) -> dict[str, object]:
+    """D without the keys whose value is None: a key the Mac does not know stays out of the payload."""
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def mail_payload(m: Mail, imap_pw: str | None, smtp_pw: str | None, prefix: str) -> dict[str, object]:
+    """com.apple.mail.managed for M: one address, the incoming server and smtp[0]; the aliases and the other
+    SMTP servers have no key (build prints them as a step by hand). A password key only when given."""
+    ident, s = f"{prefix}.mail.{m.address}", m.smtp[0]
+    return some({
+        "PayloadType": "com.apple.mail.managed", "PayloadVersion": 1, "PayloadIdentifier": ident,
+        "PayloadUUID": payload_uuid(ident), "PayloadDisplayName": f"Mail {m.address}",
+        "EmailAccountType": f"EmailType{m.protocol}", "EmailAddress": m.address, "EmailAccountName": m.full_name,
+        "EmailAccountDescription": m.address,
+        "IncomingMailServerHostName": m.imap_host, "IncomingMailServerPortNumber": m.imap_port,
+        "IncomingMailServerUseSSL": m.imap_ssl, "IncomingMailServerUsername": m.user,
+        "IncomingMailServerAuthentication": email_auth(m.imap_auth, m.user)[0], "IncomingPassword": imap_pw,
+        "OutgoingMailServerHostName": s.host, "OutgoingMailServerPortNumber": s.port,
+        "OutgoingMailServerUseSSL": s.ssl, "OutgoingMailServerUsername": s.user,
+        "OutgoingMailServerAuthentication": email_auth(s.auth, s.user)[0], "OutgoingPassword": smtp_pw})
+
+
+def dav_payload(d: Dav, password: str | None, prefix: str) -> dict[str, object]:
+    """com.apple.carddav.account or com.apple.caldav.account for D; its password key only when given."""
+    k = "CardDAV" if d.kind == "carddav" else "CalDAV"
+    ident = f"{prefix}.{d.kind}.{d.user}"
+    return some({
+        "PayloadType": f"com.apple.{d.kind}.account", "PayloadVersion": 1, "PayloadIdentifier": ident,
+        "PayloadUUID": payload_uuid(ident), "PayloadDisplayName": f"{k} {d.user}",
+        f"{k}HostName": d.host, f"{k}Port": d.port, f"{k}UseSSL": d.ssl, f"{k}Username": d.user,
+        f"{k}PrincipalURL": d.principal_url, f"{k}AccountDescription": f"{d.user} on {d.host}",
+        f"{k}Password": password})
+
+
+def by_hand(m: Mail) -> list[str]:
+    """What a profile cannot carry for M, as the steps on the phone: its aliases, its other SMTP servers."""
+    steps = [f"Email: add {', '.join(m.aliases)}"] if m.aliases else []
+    more = [f"{s.host}:{s.port}" if s.port else s.host for s in m.smtp[1:]]
+    return steps + ([f"SMTP > Other SMTP Servers: add {', '.join(more)}"] if more else [])
 
 
 def profile(payloads: list[dict[str, object]], display: str, prefix: str) -> dict[str, object]:
@@ -831,10 +879,6 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
             out(" >>> cancelled -- nothing written")
             return 0
         chosen = got
-    not_yet = [selector(i) for i in chosen if not buildable(i)]
-    if not_yet:
-        err("009", f"not built yet: {', '.join(not_yet)} -- this version writes Wi-Fi networks only "
-                   f"(the accounts' payloads follow)")
     PHASE[0] = "reading the passwords from the keychain"
     payloads: list[dict[str, object]] = []
     skipped: list[str] = []
@@ -847,12 +891,32 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
             continue
         where[s.keychain] += 1
         payloads.append(wifi_payload(w, s.value, c.id_prefix))
-    n = len(payloads)
-    info(f" >>> wifi: {n} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
+    npw = len(payloads)
+    if wifis:
+        info(f" >>> wifi: {npw} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
     if skipped:
         info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
+    for i in chosen:
+        if isinstance(i, Mail):
+            payloads.append(mail_payload(i, None, None, c.id_prefix))
+            s = i.smtp[0]
+            info(f" >>> mail {i.address}: {i.protocol} {server(i.imap_host, i.imap_port, i.imap_ssl)}, "
+                 f"SMTP {server(s.host, s.port, s.ssl)}")
+            for what, scheme, user in (("incoming", i.imap_auth, i.user), ("outgoing", i.smtp[0].auth, i.smtp[0].user)):
+                if not email_auth(scheme, user)[1]:
+                    warn(f"mail {i.address}: its {what} server's authentication '{scheme}' has no profile key -- "
+                         f"written as EmailAuthPassword")
+            steps = by_hand(i)
+            if steps:
+                warn(f"mail {i.address}: a profile takes one address and one outgoing server; add the rest by hand: "
+                     f"Settings > Apps > Mail > Mail Accounts > {i.address} >"
+                     + "".join(f"\n       {x}" for x in steps))
+            info(f" >>> mail {i.address}: no password in the profile -- the phone asks for it at install")
+        elif isinstance(i, Dav):
+            payloads.append(dav_payload(i, None, c.id_prefix))
+            info(f" >>> {i.kind} {i.user}: {detail(i)}; no password in the profile -- the phone asks for it at install")
     if not payloads:
-        err("010", "no picked item has a readable password -- nothing written")
+        err("010", "no picked network has a readable password, and no account is picked -- nothing written")
     PHASE[0] = "writing the profile"
     os.umask(0o077)
     computer = computer_name()
@@ -868,9 +932,13 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
         if folder:
             os.rmdir(folder)
         raise
+    n = len(payloads)
     out(f" >>> {n} payload{'' if n == 1 else 's'} written to {path} [plutil ok]")
-    info(f"     > it holds {n} password{'' if n == 1 else 's'} [wifi {n}]: AirDrop it to the iPhone, never mail "
-         f"it, and install it there")
+    if npw:
+        info(f"     > it holds {npw} password{'' if npw == 1 else 's'} [wifi {npw}]: AirDrop it to the iPhone, "
+             f"never mail it, and install it there")
+    else:
+        info("     > it holds no password: AirDrop it to the iPhone and install it there")
     PHASE[0] = "asking whether the profile is installed"
     offer_removal(path, folder)
     return 0
@@ -923,8 +991,8 @@ usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
   build [<ITEM>...]
                  write a profile holding the ITEMs. No ITEM at a terminal
                  (and the bare call): pick them, keys below. No ITEM and
-                 no terminal: an error. This version writes Wi-Fi
-                 networks; mail, CardDAV and CalDAV are listed only.
+                 no terminal: an error. A network goes in with its
+                 password, an account without (the phone asks).
 
   <ITEM>         a number as list prints it, a range (3-7), or
                  wifi | wifi:<SSID> | mail | mail:<ADDRESS>
@@ -1214,8 +1282,18 @@ class T:
             return cast(dict[str, object], plistlib.load(fh))
 
 
+def payloads_in(prof: dict[str, object]) -> list[dict[str, object]]:
+    return [cast(dict[str, object], x) for x in cast(list[object], prof["PayloadContent"])]
+
+
 def ssids_in(prof: dict[str, object]) -> list[str]:
-    return [str(cast(dict[str, object], x)["SSID_STR"]) for x in cast(list[object], prof["PayloadContent"])]
+    return [str(x["SSID_STR"]) for x in payloads_in(prof)]
+
+
+def types_in(prof: dict[str, object]) -> list[str]:
+    """Each payload as <kind>:<name>, the kind and name read back from its PayloadIdentifier."""
+    return [":".join(str(x["PayloadIdentifier"]).removeprefix("local.my-mobileconfig.").split(".", 1))
+            for x in payloads_in(prof)]
 
 
 def listed(o: str) -> list[list[str]]:
@@ -1514,6 +1592,57 @@ def t_build_wifi(t: T) -> None:
           (p2["PayloadUUID"], t.profile(out2)["PayloadUUID"]), (p0.get("PayloadUUID"), prof.get("PayloadUUID")))
 
 
+def t_build_accounts(t: T) -> None:
+    gss = {"host": "imap.example.com", "port": 993, "ssl": True, "ssl_direct": True, "auth": "GSSAPI"}
+    t.my_mail([mail_account(), mail_account(uuid="E5", address="old@example.org", enabled=False, aliases=[],
+                                            smtp=[cast(list[object], mail_account()["smtp"])[0]]),
+               mail_account(uuid="F6", address="gss@example.com", aliases=[], imap=gss,
+                            smtp=[cast(list[object], mail_account()["smtp"])[0]])])
+    accounts_db(t, [(1, "com.apple.account.CardDAV", None, 1, None, {
+        "Hostname": "dav.example.org", "PortNumber": 443, "useSSL": True, "userName": "me",
+        "AccountURL": "https://dav.example.org/me/"})])
+    rc, o, _ = t.run("list")
+    t.is_("list: an account switched off in Mail is listed and marked",
+          (rc, [x[-3:] for x in listed(o) if x[0] == "mail:old@example.org"]), (0, [["off", "in", "Mail"]]))
+    out1 = t.p("a.mobileconfig")
+    rc, o, e = t.run("build", "mail:me@example.org", "carddav:me", "-o", out1)
+    ps = payloads_in(t.profile(out1)) if os.path.exists(out1) else []
+    t.is_("build mail: Apple's keys -- one address, the IMAP server, smtp[0]; no password key",
+          {k: v for k, v in ps[0].items() if k != "PayloadUUID"} if ps else None,
+          {"PayloadType": "com.apple.mail.managed", "PayloadVersion": 1,
+           "PayloadIdentifier": "local.my-mobileconfig.mail.me@example.org", "PayloadDisplayName": "Mail me@example.org",
+           "EmailAccountType": "EmailTypeIMAP", "EmailAddress": "me@example.org", "EmailAccountName": "M E",
+           "EmailAccountDescription": "me@example.org",
+           "IncomingMailServerHostName": "imap.example.org", "IncomingMailServerPortNumber": 993,
+           "IncomingMailServerUseSSL": True, "IncomingMailServerUsername": "me-login",
+           "IncomingMailServerAuthentication": "EmailAuthPassword",
+           "OutgoingMailServerHostName": "smtp.example.org", "OutgoingMailServerPortNumber": 587,
+           "OutgoingMailServerUseSSL": True, "OutgoingMailServerUsername": "me-login",
+           "OutgoingMailServerAuthentication": "EmailAuthPassword"})
+    t.is_("build carddav: Apple's keys, no password key",
+          {k: v for k, v in ps[1].items() if k != "PayloadUUID"} if len(ps) > 1 else None,
+          {"PayloadType": "com.apple.carddav.account", "PayloadVersion": 1,
+           "PayloadIdentifier": "local.my-mobileconfig.carddav.me", "PayloadDisplayName": "CardDAV me",
+           "CardDAVHostName": "dav.example.org", "CardDAVPort": 443, "CardDAVUseSSL": True, "CardDAVUsername": "me",
+           "CardDAVPrincipalURL": "https://dav.example.org/me/", "CardDAVAccountDescription": "me on dav.example.org"})
+    t.is_("ADVERSARIAL: build mail: the aliases and the second SMTP server are named as a step by hand, on stderr",
+          (rc, "add the rest by hand: Settings > Apps > Mail > Mail Accounts > me@example.org >\n"
+               "       Email: add a@example.org, b@example.net\n"
+               "       SMTP > Other SMTP Servers: add mx2.example.net:465\n" in e), (0, True))
+    t.is_("build accounts only: the phone asks each password, the profile holds none, no wifi line",
+          (" >>> mail me@example.org: no password in the profile -- the phone asks for it at install" in o,
+           " >>> carddav me: dav.example.org:443; no password in the profile" in o, " >>> wifi:" in o,
+           " >>> 2 payloads written to " in o, "     > it holds no password: AirDrop it" in o),
+          (True, True, False, True, True))
+    out2 = t.p("b.mobileconfig")
+    rc, o, e = t.run("build", "mail:gss@example.com", "-o", out2)
+    p = payloads_in(t.profile(out2))[0] if os.path.exists(out2) else {}
+    t.is_("ADVERSARIAL: an authentication with no profile key -- written as a password, and named",
+          (rc, p.get("IncomingMailServerAuthentication"),
+           "mail gss@example.com: its incoming server's authentication 'GSSAPI' has no profile key" in e,
+           "by hand" in e), (0, "EmailAuthPassword", True, False))
+
+
 def t_build_refuse(t: T) -> None:
     out1 = t.write("exists.mobileconfig", "mine\n")
     rc, _, e = t.run("build", "wifi", "-o", out1)
@@ -1522,11 +1651,6 @@ def t_build_refuse(t: T) -> None:
           (1, True, "mine\n", False))
     rc, _, e = t.run("build")
     t.is_("build with no ITEM, not at a terminal: ERROR 003", (rc, e.startswith("ERROR 003")), (1, True))
-    t.my_mail([mail_account()])
-    rc, _, e = t.run("build", "wifi", "mail:me@example.org", "-o", t.p("x.mobileconfig"))
-    t.is_("build mail:<ADDRESS>: ERROR 009 (not built yet), no password read, nothing written",
-          (rc, e.startswith("ERROR 009"), os.path.exists(t.p("security.calls")), os.path.exists(t.p("x.mobileconfig"))),
-          (1, True, False, False))
     rc, _, e = t.run("build", "wifi", "-o", t.p("y.mobileconfig"))
     t.is_("build: no network with a readable password: ERROR 010, nothing written",
           (rc, e.startswith("ERROR 010"), os.path.exists(t.p("y.mobileconfig"))), (1, True, False))
@@ -1554,10 +1678,11 @@ def t_pick(t: T) -> None:
     t.key("Office", "pw2")
     t.my_mail([mail_account()])
     rc, o, _ = t.run("build", "-o", t.p("a.mobileconfig"), plant="tty", stdin="2\n3\nq\nn\n")
-    t.is_("pick: the proposal is every network; 2 toggles Office off; mail refused (not built yet); q writes",
+    t.is_("pick: the proposal is every network, no account; 2 toggles Office off, 3 the mail account on; q writes",
           (rc, "|   [x]    1  wifi:HomeNet" in o, "|   [ ]    2  wifi:Office" in o,
-           "| mail:me@example.org: not built yet" in o,
-           ssids_in(t.profile(t.p("a.mobileconfig"))) if rc == 0 else None), (0, True, True, True, ["HomeNet"]))
+           "|   [x]    3  mail:me@example.org" in o,
+           types_in(t.profile(t.p("a.mobileconfig"))) if rc == 0 else None),
+          (0, True, True, True, ["wifi:HomeNet", "mail:me@example.org"]))
     rc, o, _ = t.run("build", "-o", t.p("b.mobileconfig"), plant="tty", stdin="Q\n")
     t.is_("pick: Q with the proposal unchanged quits at once -- nothing written, rc 0",
           (rc, "discard" in o, " >>> cancelled -- nothing written" in o, os.path.exists(t.p("b.mobileconfig"))),
@@ -1566,8 +1691,8 @@ def t_pick(t: T) -> None:
     t.is_("pick: Q asks with the real count of changes (1-2 off, 2 on again: 1), n reads on, Q y cancels",
           (rc, "discard 1 change and quit? (y/n)" in o, " >>> cancelled -- nothing written" in o,
            os.path.exists(t.p("b.mobileconfig"))), (0, True, True, False))
-    rc, o, _ = t.run("build", "-o", t.p("c.mobileconfig"), plant="tty", stdin="all\nq\no\nq\nn\n")
-    t.is_("pick: all toggles off what is picked; q with nothing picked says so; o takes the proposal again",
+    rc, o, _ = t.run("build", "-o", t.p("c.mobileconfig"), plant="tty", stdin="1-2\nq\no\nq\nn\n")
+    t.is_("pick: 1-2 toggles both networks off; q with nothing picked says so; o takes the proposal again",
           (rc, "| nothing is picked" in o,
            ssids_in(t.profile(t.p("c.mobileconfig"))) if rc == 0 else o), (0, True, ["HomeNet", "Office"]))
     ed = t.write("bin/ed.sh", '#!/bin/dash\nprintf "# a comment\\nwifi:office\\n" > "$1"\n', 0o755)
@@ -1631,7 +1756,9 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("dav: Accounts4.sqlite's CardDAV and CalDAV; children, inactive, unreadable", t_dav_read),
     ("items: numbers, ranges, kinds, selectors, all; ERROR 004", t_items),
     ("build wifi: the payloads, the keychains, no password shown, stable UUIDs", t_build_wifi),
-    ("build: an existing -o, no ITEM off a terminal, mail not built yet, no password, plutil refusing", t_build_refuse),
+    ("build accounts: mail and CardDAV payloads without a password, the step by hand, an unknown auth named, "
+     "off in Mail listed", t_build_accounts),
+    ("build: an existing -o, no ITEM off a terminal, no password and no account, plutil refusing", t_build_refuse),
     ("build: the default folder 0700, the file 0600", t_write_mode),
     ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),
     ("remove: y removes the profile and its folder, n keeps it", t_remove),
