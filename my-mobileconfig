@@ -4,7 +4,8 @@
 `list` shows what this Mac could put into a .mobileconfig for an iPhone or iPad:
 its remembered Wi-Fi networks, and the main user's Apple Mail accounts (as
 my-mail lists them), CardDAV and CalDAV accounts. `build` writes the profile:
-a network with its password, an account without one (the phone asks for it).
+a network with its password; an account with the password another program
+keeps in the keychain for its server and user, else without (the phone asks).
 Stdlib only: -I keeps PYTHONPATH and the user's site out, -S skips site.
 """
 from __future__ import annotations
@@ -717,9 +718,10 @@ def parse_one(word: str, items: Sequence[Item]) -> list[Item]:
 
 @dataclass(frozen=True)
 class Secret:
-    """A password and the keychain it came from; never printed."""
+    """A password, the keychain it came from and, when borrowed, the label of the item it was; never printed."""
     value: str = field(repr=False)
     keychain: Literal["login", "System"]
+    label: str = ""
 
 
 def wifi_password(ssid: str) -> Secret | None:
@@ -734,6 +736,88 @@ def wifi_password(ssid: str) -> Secret | None:
             return Secret(value, "login" if where == "login" else "System")
         dbg(f"{ssid}: no password in the {where} keychain [security rc {p.returncode}]")
     return None
+
+
+@dataclass(frozen=True)
+class KeyItem:
+    """One keychain item as `security dump-keychain` lists it: its class and attributes, never its secret."""
+    keychain: str                 # the path of the keychain holding it
+    cls: str                      # genp (a generic password), inet (an internet one), ...
+    label: str = ""
+    account: str = ""
+    server: str = ""
+    service: str = ""
+    protocol: str = ""
+
+
+DUMP_ATTR: Final = re.compile(r'^\s+(0x00000007 |"(acct|srvr|svce|ptcl)")<\w+>=(.*)$')
+
+
+def dump_value(raw: str) -> str:
+    """A dump-keychain value: "text", or 0x<hex> (then its quoted rendering) for one not printable; <NULL>: ""."""
+    if raw.startswith('"') and raw.endswith('"') and len(raw) > 1:
+        return raw[1:-1]
+    m = re.match(r"0x([0-9A-Fa-f]+)\b", raw)
+    return bytes.fromhex(m.group(1)).decode("utf-8", "replace").rstrip("\0") if m else ""
+
+
+def keychain_items() -> list[KeyItem]:
+    """Every item of the login keychain (the user's search list) and the System one, attributes only: listing
+    them asks nothing and reads no password. A keychain that cannot be listed adds none, said with -D."""
+    items: list[KeyItem] = []
+    for extra in ([], [SYSTEM_KEYCHAIN]):
+        p = run([tools["security"], "dump-keychain", *extra])
+        if p.returncode != 0:
+            dbg(f"dump-keychain {' '.join(extra) or '(search list)'}: nothing listed [security rc {p.returncode}]")
+        cur: dict[str, str] | None = None
+        for line in p.stdout.splitlines() + ["keychain: "]:
+            if line.startswith("keychain: "):
+                if cur is not None:
+                    items.append(KeyItem(**cur))
+                cur = {"keychain": line.removeprefix("keychain: ").strip().strip('"'), "cls": ""}
+            elif cur is not None and line.startswith("class: "):
+                cur["cls"] = line.removeprefix("class: ").strip().strip('"')
+            elif cur is not None and (m := DUMP_ATTR.match(line)):
+                cur[{"acct": "account", "srvr": "server", "svce": "service", "ptcl": "protocol"}.get(
+                    m.group(2) or "", "label")] = dump_value(m.group(3))
+    return [i for i in items if i.cls]
+
+
+def keeps_for(k: KeyItem, host: str, user: str) -> bool:
+    """Whether K is another program's password for HOST and USER: an internet item of that server and account,
+    or a generic one whose service reads `<program> - <host> (<user>)`. Never the user alone: on a Mac one
+    account's user name matched 22 items of other servers and programs."""
+    if k.cls == "inet":
+        return k.server.lower() == host.lower() and k.account == user
+    m = re.fullmatch(r".+ - (\S+) \((.+)\)", k.service) if k.cls == "genp" else None
+    return m is not None and m.group(1).lower() == host.lower() and m.group(2) == user
+
+
+def borrowed_password(items: Sequence[KeyItem], host: str, user: str | None) -> Secret | None:
+    """The password another program keeps for HOST and USER (the first of ITEMS that keeps_for), read from
+    exactly that item; None: no such item, or the prompt denied -- the phone then asks. On stdout: never an
+    argument, never logged."""
+    for k in items:
+        if user is None or not keeps_for(k, host, user):
+            continue
+        if k.cls == "inet":
+            which = ["find-internet-password", "-s", k.server, "-a", k.account, *(["-r", k.protocol] if k.protocol else [])]
+        else:
+            which = ["find-generic-password", "-s", k.service, *(["-a", k.account] if k.account else [])]
+        p = run([tools["security"], *which, *(["-l", k.label] if k.label else []), "-w", k.keychain])
+        value = p.stdout.rstrip("\n")
+        where: Literal["login", "System"] = "System" if k.keychain == SYSTEM_KEYCHAIN else "login"
+        if p.returncode == 0 and value:
+            dbg(f"{host} ({user}): [password: {len(value)} chars, {k.label}, {where} keychain]")
+            return Secret(value, where, k.label)
+        dbg(f"{host} ({user}): {k.label} gave none [security rc {p.returncode}]")
+    return None
+
+
+def said(what: str, s: Secret | None) -> str:
+    """How build names one password of an account: where it came from, or that the phone asks."""
+    return (f"{what}password from {s.label} [{s.keychain}]" if s else
+            f"no {what}password in the profile (the phone asks for it at install)")
 
 
 # ---------------------------------------------------------------------------
@@ -892,14 +976,18 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
         where[s.keychain] += 1
         payloads.append(wifi_payload(w, s.value, c.id_prefix))
     npw = len(payloads)
+    nborrowed = 0
+    items = keychain_items() if any(isinstance(i, (Mail, Dav)) for i in chosen) else []
     if wifis:
         info(f" >>> wifi: {npw} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
     if skipped:
         info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
     for i in chosen:
         if isinstance(i, Mail):
-            payloads.append(mail_payload(i, None, None, c.id_prefix))
             s = i.smtp[0]
+            pin, pout = borrowed_password(items, i.imap_host, i.user), borrowed_password(items, s.host, s.user)
+            nborrowed += (pin is not None) + (pout is not None)
+            payloads.append(mail_payload(i, pin.value if pin else None, pout.value if pout else None, c.id_prefix))
             info(f" >>> mail {i.address}: {i.protocol} {server(i.imap_host, i.imap_port, i.imap_ssl)}, "
                  f"SMTP {server(s.host, s.port, s.ssl)}")
             for what, scheme, user in (("incoming", i.imap_auth, i.user), ("outgoing", i.smtp[0].auth, i.smtp[0].user)):
@@ -911,10 +999,14 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
                 warn(f"mail {i.address}: a profile takes one address and one outgoing server; add the rest by hand: "
                      f"Settings > Apps > Mail > Mail Accounts > {i.address} >"
                      + "".join(f"\n       {x}" for x in steps))
-            info(f" >>> mail {i.address}: no password in the profile -- the phone asks for it at install")
+            info(f" >>> mail {i.address}: " + (f"{said('incoming ', pin)}; {said('outgoing ', pout)}" if pin or pout
+                                                 else "no password in the profile -- the phone asks for it at install"))
         elif isinstance(i, Dav):
-            payloads.append(dav_payload(i, None, c.id_prefix))
-            info(f" >>> {i.kind} {i.user}: {detail(i)}; no password in the profile -- the phone asks for it at install")
+            pw = borrowed_password(items, i.host, i.user)
+            nborrowed += pw is not None
+            payloads.append(dav_payload(i, pw.value if pw else None, c.id_prefix))
+            info(f" >>> {i.kind} {i.user}: {detail(i)}; " + (said("", pw) if pw else
+                 "no password in the profile -- the phone asks for it at install"))
     if not payloads:
         err("010", "no picked network has a readable password, and no account is picked -- nothing written")
     PHASE[0] = "writing the profile"
@@ -934,8 +1026,10 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
         raise
     n = len(payloads)
     out(f" >>> {n} payload{'' if n == 1 else 's'} written to {path} [plutil ok]")
-    if npw:
-        info(f"     > it holds {npw} password{'' if npw == 1 else 's'} [wifi {npw}]: AirDrop it to the iPhone, "
+    if npw + nborrowed:
+        n = npw + nborrowed
+        kinds = ", ".join(f"{k} {v}" for k, v in (("wifi", npw), ("borrowed", nborrowed)) if v)
+        info(f"     > it holds {n} password{'' if n == 1 else 's'} [{kinds}]: AirDrop it to the iPhone, "
              f"never mail it, and install it there")
     else:
         info("     > it holds no password: AirDrop it to the iPhone and install it there")
@@ -992,7 +1086,8 @@ usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
                  write a profile holding the ITEMs. No ITEM at a terminal
                  (and the bare call): pick them, keys below. No ITEM and
                  no terminal: an error. A network goes in with its
-                 password, an account without (the phone asks).
+                 password; an account with the one another program keeps
+                 for its server and user, else without (the phone asks).
 
   <ITEM>         a number as list prints it, a range (3-7), or
                  wifi | wifi:<SSID> | mail | mail:<ADDRESS>
@@ -1161,21 +1256,33 @@ case $1 in
 esac
 """
 
-# Answers find-generic-password ... -a <SSID> -w [<keychain>] from {d}/kc.login/<SSID> or kc.System/<SSID>.
+# The keychain from {d}: dump-keychain [<keychain>] prints {d}/dump.login or dump.System; a password comes from
+# {d}/kc.<login|System>/<name>: <SSID> (-D ... -a <SSID>), inet:<host>:<user> (find-internet-password -s -a),
+# genp:<service> (find-generic-password -s).
 SECURITY: Final = """\
 #!/bin/dash
-kc=login; ssid=""
+verb=$1; shift
+kc=login; a=""; s=""
 while [ $# -gt 0 ]; do
   case $1 in
-    -a) ssid=$2; shift ;;
+    -a) a=$2; shift ;;
+    -s) s=$2; shift ;;
+    -D|-l|-r) shift ;;
     */System.keychain) kc=System ;;
   esac
   shift
 done
-echo "$kc $ssid" >> "{d}/security.calls"
-[ -f "{d}/kc.$kc/$ssid" ] || {{ echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }}
-cat "{d}/kc.$kc/$ssid"
+echo "$verb $kc $s $a" >> "{d}/security.calls"
+case $verb in
+  dump-keychain) [ ! -f "{d}/dump.$kc" ] || cat "{d}/dump.$kc"; exit 0 ;;
+  find-internet-password) f="inet:$s:$a" ;;
+  *) f=$a; [ -z "$s" ] || f="genp:$s" ;;
+esac
+[ -f "{d}/kc.$kc/$f" ] || {{ echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }}
+cat "{d}/kc.$kc/$f"
 """
+
+TEST_KEYCHAINS: Final = {"login": "/Users/test/Library/Keychains/login.keychain-db", "System": SYSTEM_KEYCHAIN}
 
 PORTS: Final = """\
 
@@ -1242,8 +1349,21 @@ class T:
     def nets(self, *ssids: str) -> None:
         self.write("nets", "Preferred networks on en0:\n" + "".join(f"\t{s}\n" for s in ssids))
 
-    def key(self, ssid: str, pw: str, kc: str = "login") -> None:
-        self.write(f"kc.{kc}/{ssid}", pw + "\n")
+    def key(self, name: str, pw: str, kc: str = "login") -> None:
+        self.write(f"kc.{kc}/{name}", pw + "\n")
+
+    def dump(self, kc: str, *items: tuple[str, dict[str, str]]) -> None:
+        """What `security dump-keychain` prints for KC: each item (class, attributes) as it does -- the label
+        as 0x00000007, a value quoted or as 0x<hex> with its quoted rendering, a <NULL> and a date beside."""
+        text = ""
+        for cls, attrs in items:
+            text += f'keychain: "{TEST_KEYCHAINS[kc]}"\nversion: 512\nclass: "{cls}"\nattributes:\n'
+            text += '    0x00000008 <blob>=<NULL>\n    "cdat"<timedate>=0x32303236313231393030303030305A00  ' \
+                    '"20261219000000Z\\000"\n'
+            for k, v in attrs.items():
+                key = "0x00000007 " if k == "labl" else f'"{k}"'
+                text += f'    {key}<blob>={v if v.startswith("0x") else chr(34) + v + chr(34)}\n'
+        self.write(f"dump.{kc}", text)
 
     def my_mail(self, accounts: list[dict[str, object]], rc: int = 0) -> None:
         """A fake my-mail on PATH: its argv into my-mail.args, ACCOUNTS as apple-mail --json."""
@@ -1643,6 +1763,42 @@ def t_build_accounts(t: T) -> None:
            "by hand" in e), (0, "EmailAuthPassword", True, False))
 
 
+def t_accounts_borrowed(t: T) -> None:
+    t.my_mail([mail_account()])
+    accounts_db(t, [(1, "com.apple.account.CalDAV", None, 1, "me", {"Hostname": "dav.example.org", "PortNumber": 443,
+                                                                   "SSLEnabled": True})])
+    t.dump("login",
+           ("genp", {"labl": "Claude Code-credentials", "acct": "me", "svce": "Claude Code-credentials"}),
+           ("inet", {"labl": "files.example.org", "acct": "me-login", "srvr": "files.example.org", "ptcl": "smb "}),
+           ("genp", {"labl": "BusyContacts - other.example.org (me)", "acct": "me",
+                     "svce": "BusyContacts - other.example.org (me)"}),
+           ("genp", {"labl": "BusyCal - dav.example.org (me)", "svce": "BusyCal - dav.example.org (me)"}))
+    t.dump("System", ("inet", {"labl": "CCC: smtp.example.org", "acct": '0x6D652D6C6F67696E  "me-login"',
+                               "srvr": "smtp.example.org", "ptcl": "smtp"}))
+    t.key("genp:Claude Code-credentials", "pw-decoy-1")
+    t.key("inet:files.example.org:me-login", "pw-decoy-2")
+    t.key("genp:BusyContacts - other.example.org (me)", "pw-decoy-3")
+    t.key("genp:BusyCal - dav.example.org (me)", "pw-dav-4")
+    t.key("inet:smtp.example.org:me-login", "pw-smtp-5", "System")
+    out1 = t.p("a.mobileconfig")
+    rc, o, e = t.run("-D", "build", "mail:me@example.org", "caldav:me", "-o", out1)
+    ps: list[dict[str, object]] = payloads_in(t.profile(out1)) if os.path.exists(out1) else [{}, {}]
+    t.is_("account: borrowed -- CalDAV from BusyCal's item, SMTP from CCC's in System, each named; IMAP: the phone asks",
+          (rc, ps[1].get("CalDAVPassword"), ps[0].get("OutgoingPassword"), "IncomingPassword" in ps[0],
+           " >>> caldav me: dav.example.org:443; password from BusyCal - dav.example.org (me) [login]" in o,
+           " >>> mail me@example.org: no incoming password in the profile (the phone asks for it at install); "
+           "outgoing password from CCC: smtp.example.org [System]" in o,
+           "     > it holds 2 passwords [borrowed 2]: AirDrop it" in o),
+          (0, "pw-dav-4", "pw-smtp-5", False, True, True, True))
+    with open(out1 if os.path.exists(out1) else os.devnull, "rb") as fh:
+        raw = fh.read()
+    t.is_("ADVERSARIAL: account: user alone -- an item of the user's on another server, or of no server, is never "
+          "taken", [d for d in (b"pw-decoy-1", b"pw-decoy-2", b"pw-decoy-3") if d in raw], [])
+    t.is_("ADVERSARIAL: -D names a borrowed password's length and its item, never the password",
+          (any(pw in o + e for pw in ("pw-dav-4", "pw-smtp-5")),
+           "[password: 8 chars, BusyCal - dav.example.org (me), login keychain]" in e), (False, True))
+
+
 def t_build_refuse(t: T) -> None:
     out1 = t.write("exists.mobileconfig", "mine\n")
     rc, _, e = t.run("build", "wifi", "-o", out1)
@@ -1758,6 +1914,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("build wifi: the payloads, the keychains, no password shown, stable UUIDs", t_build_wifi),
     ("build accounts: mail and CardDAV payloads without a password, the step by hand, an unknown auth named, "
      "off in Mail listed", t_build_accounts),
+    ("account: another program's keychain item for its host and user, never the user alone", t_accounts_borrowed),
     ("build: an existing -o, no ITEM off a terminal, no password and no account, plutil refusing", t_build_refuse),
     ("build: the default folder 0700, the file 0600", t_write_mode),
     ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),
