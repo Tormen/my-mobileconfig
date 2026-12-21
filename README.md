@@ -14,19 +14,26 @@ its incoming and its outgoing servers; `off in Mail` when it is switched off the
 accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user running it. The
 pick proposes every network and no account. `my-mobileconfig -h` has the options and the pick's keys.
 
-An account goes into the profile without its password: the phone asks for it at install. A mail payload holds one
-address and one outgoing server (Apple's keys, below), so `build` prints what is left to add by hand on the phone
--- the aliases and the other SMTP servers. A server authentication with no profile key is written as a password,
-and named.
+A mail payload holds one address and one outgoing server (Apple's keys, below), so `build` prints what is left to
+add by hand on the phone -- the aliases and the other SMTP servers. A server authentication with no profile key is
+written as a password, and named. An iCloud contacts or calendar account is left out (the phone gets it from its
+Apple ID), and so is a calendar subscribed by URL.
 
-**The profile holds the networks' passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
+Passwords are read from the keychain at build; macOS asks once per item. A network's: the login keychain, then the
+System keychain; a network without a readable one is left out, and named. macOS keeps a mail, CardDAV or CalDAV
+account's own password where `security` does not reach, so an account takes the one another program keeps for the
+same server and user (BusyCal, BusyContacts, Carbon Copy Cloner, ...), never one that matches the user name alone;
+an account with none goes in without it, and the phone asks for it at install. `build` names which.
+
+**The profile holds its passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
 the phone, never mail it or put it in a cloud folder; install it there (Settings, "Profile Downloaded"); then
-delete it -- at a terminal my-mobileconfig asks and removes it (`rm`, not the Trash), else it prints the `rm`.
-Every build carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before,
-together with every network and account it brought.
+delete it -- at a terminal my-mobileconfig asks and removes it (`rm`, not the Trash), else it prints the `rm`. It is
+neither signed (iOS shows "Unverified") nor encrypted: iOS decrypts a profile only with a certificate already on
+the device, which a phone without MDM has not.
 
-A network's password is read from the keychain at build, the login keychain first, then the System keychain; macOS
-asks once per item. A network without a readable password is left out, and named.
+The profile stays installed: removing it on the phone removes every network and account it brought. Every build
+carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before -- build it with
+everything the phone should get.
 
 **Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part (not public yet): its
 `apple-mail --json` lists the Mac's Mail.app accounts. Without it Wi-Fi, CardDAV and CalDAV are still listed, and
