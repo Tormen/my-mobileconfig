@@ -33,7 +33,7 @@ NAME: Final = "my-mobileconfig"
 VERSION: Final = "0.1"
 SCRIPT_COMMIT = ""
 CONFIG_ENV: Final = "MY_MOBILECONFIG_CONFIG"
-MY_MAIL: Final = "my-mail (https://github.com/Tormen/my-mail, not public yet)"
+MY_MAIL: Final = "my-mail (https://github.com/Tormen/my-mail)"
 ACCOUNTS_DB: Final = "Library/Accounts/Accounts4.sqlite"
 SYSTEM_KEYCHAIN: Final = "/Library/Keychains/System.keychain"
 
@@ -1619,7 +1619,8 @@ def t_mail_parse(t: T) -> None:
 def t_mail_missing(t: T) -> None:
     rc, o, _ = t.run("list")
     t.is_("ADVERSARIAL: no my-mail on PATH -- Wi-Fi still listed, the mail part named with where my-mail is",
-          (rc, "wifi:HomeNet" in o, " >>> mail: my-mail is not installed -- the mail part needs my-mail (https://" in o),
+          (rc, "wifi:HomeNet" in o,
+           " >>> mail: my-mail is not installed -- the mail part needs my-mail (https://github.com/Tormen/my-mail)" in o),
           (0, True, True))
     rc, _, e = t.run("build", "mail:me@example.org", "-o", t.p("x.mobileconfig"))
     t.is_("build mail:<ADDRESS> without my-mail: ERROR 004, nothing written",

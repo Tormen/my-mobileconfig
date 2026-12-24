@@ -35,7 +35,7 @@ The profile stays installed: removing it on the phone removes every network and 
 carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before -- build it with
 everything the phone should get.
 
-**Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part (not public yet): its
+**Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part: its
 `apple-mail --json` lists the Mac's Mail.app accounts. Without it Wi-Fi, CardDAV and CalDAV are still listed, and
 the mail part says my-mail is missing.
 
