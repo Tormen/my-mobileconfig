@@ -27,6 +27,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Final, Literal, NoReturn, cast
 
 NAME: Final = "my-mobileconfig"
@@ -116,8 +117,8 @@ DEFAULT_CONFIG: Final = """\
 ## Plain KEY="value" lines, read and never run. A key left out keeps its default; the LOCAL
 ## file (the site's CONFIG_LOCAL_DIR) is read last and wins.
 
-## the profile's identifier; each payload's is <ID_PREFIX>.<kind>.<name>. Every build carries
-## it, so installing a new profile replaces the one installed before
+## the profile identifier for build; build --profiles appends the target's file name stem.
+## Each payload adds .<kind>.<name> to its profile's identifier.
 ID_PREFIX="local.my-mobileconfig"
 
 ## Wi-Fi networks never listed nor exported, ';'-separated
@@ -559,6 +560,52 @@ def parse_items(words: Sequence[str], items: Sequence[Item]) -> list[Item]:
     return [i for k, i in enumerate(items) if k in picked]
 
 
+@dataclass
+class ProfileSelection:
+    """One named audience and the inventory entries its profile must contain."""
+    target: str
+    filename_stem: str
+    items: list[Item] = field(default_factory=list[Item])
+
+
+def read_profile_selections(path: str, items: Sequence[Item]) -> list[ProfileSelection]:
+    """Resolve every [target] and its named selectors before looking up passwords."""
+    try:
+        lines = Path(path).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as e:
+        raise Err("028", f"cannot read the profile lists '{path}': {e}") from e
+    selections: dict[str, ProfileSelection] = {}
+    current: ProfileSelection | None = None
+    for number, line in enumerate(lines, start=1):
+        word = line.strip()
+        if not word or word.startswith("#"):
+            continue
+        heading = re.fullmatch(r"\[([^\[\]]+)\]", word)
+        if heading:
+            target = heading[1].strip()
+            stem = re.sub(r"[^a-z0-9]+", "-", target.lower()).strip("-")
+            if not stem or stem in selections:
+                err("029", f"{path}:{number}: profile target '{target}' needs a unique file name")
+            current = selections[stem] = ProfileSelection(target, stem)
+            continue
+        kind, _, name = word.partition(":")
+        if current is None or kind.lower() not in KINDS or not name:
+            err("030", f"{path}:{number}: expected a [target] or one named selector under it, got '{word}'")
+        try:
+            matched = parse_items([word], items)
+        except Err as e:
+            raise Err(e.code, f"{path}:{number} [{current.target}]: {e.msg}", e.exit_code) from e
+        if len(matched) != 1:
+            err("031", f"{path}:{number} [{current.target}]: '{word}' matches {len(matched)} items, expected one")
+        if matched[0] not in current.items:
+            current.items.append(matched[0])
+    empty = [s.target for s in selections.values() if not s.items]
+    if not selections or empty:
+        err("032", f"{path}: each profile needs a [target] with at least one selector"
+            + (f" (empty: {', '.join(empty)})" if empty else ""))
+    return list(selections.values())
+
+
 def server(host: str, port: int | None, ssl: bool | None = None) -> str:
     """host:port, and ' ssl' when SSL is on -- one spelling for list and build."""
     return (f"{host}:{port}" if port else host) + (" ssl" if ssl else "")
@@ -814,10 +861,10 @@ def borrowed_password(items: Sequence[KeyItem], host: str, user: str | None) -> 
     return None
 
 
-def said(what: str, s: Secret | None) -> str:
+def said(what: str, s: Secret | None, password_prompt: str) -> str:
     """How build names one password of an account: where it came from, or that the phone asks."""
     return (f"{what}password from {s.label} [{s.keychain}]" if s else
-            f"no {what}password in the profile (the phone asks for it at install)")
+            f"no {what}password in the profile ({password_prompt})")
 
 
 # ---------------------------------------------------------------------------
@@ -947,6 +994,69 @@ def offer_removal(path: str, folder: str) -> None:
             return
 
 
+@dataclass(frozen=True)
+class ProfileContent:
+    payloads: list[dict[str, object]]
+    wifi_passwords: int
+    borrowed_passwords: int
+
+
+def build_payloads(chosen: Sequence[Item], prefix: str, items: Sequence[KeyItem],
+                   target: str = "") -> ProfileContent:
+    """Collect the payloads and report their passwords. A named profile requires every selected network."""
+    payloads: list[dict[str, object]] = []
+    skipped: list[str] = []
+    where = {"login": 0, "System": 0}
+    wifis = [i for i in chosen if isinstance(i, Wifi)]
+    for w in wifis:
+        s = wifi_password(w.ssid)
+        if s is None:
+            skipped.append(w.ssid)
+            continue
+        where[s.keychain] += 1
+        payloads.append(wifi_payload(w, s.value, prefix))
+    npw = len(payloads)
+    nborrowed = 0
+    if wifis:
+        info(f" >>> wifi: {npw} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
+    if skipped:
+        if target:
+            err("033", f"[{target}]: no readable Wi-Fi password for {', '.join(skipped)} -- no profiles written")
+        info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
+    password_prompt = ("the device" if target else "the phone") + " asks for it at install"
+    for i in chosen:
+        if isinstance(i, Mail):
+            s = i.smtp[0]
+            pin, pout = borrowed_password(items, i.imap_host, i.user), borrowed_password(items, s.host, s.user)
+            nborrowed += (pin is not None) + (pout is not None)
+            payloads.append(mail_payload(i, pin.value if pin else None, pout.value if pout else None, prefix))
+            info(f" >>> mail {i.address}: {i.protocol} {server(i.imap_host, i.imap_port, i.imap_ssl)}, "
+                 f"SMTP {server(s.host, s.port, s.ssl)}")
+            for what, scheme, user in (("incoming", i.imap_auth, i.user), ("outgoing", i.smtp[0].auth, i.smtp[0].user)):
+                if not email_auth(scheme, user)[1]:
+                    warn(f"mail {i.address}: its {what} server's authentication '{scheme}' has no profile key -- "
+                         f"written as EmailAuthPassword")
+            steps = by_hand(i)
+            if steps:
+                warn(f"mail {i.address}: a profile takes one address and one outgoing server; add the rest by hand: "
+                     + (f"{i.address} >" if target else f"Settings > Apps > Mail > Mail Accounts > {i.address} >")
+                     + "".join(f"\n       {x}" for x in steps))
+            password_note = (
+                f"{said('incoming ', pin, password_prompt)}; {said('outgoing ', pout, password_prompt)}"
+                if pin or pout else f"no password in the profile -- {password_prompt}"
+            )
+            info(f" >>> mail {i.address}: {password_note}")
+        elif isinstance(i, Dav):
+            pw = borrowed_password(items, i.host, i.user)
+            nborrowed += pw is not None
+            payloads.append(dav_payload(i, pw.value if pw else None, prefix))
+            info(f" >>> {i.kind} {i.user}: {detail(i)}; " + (said("", pw, password_prompt) if pw else
+                 f"no password in the profile -- {password_prompt}"))
+    if not payloads:
+        err("010", "no picked network has a readable password, and no account is picked -- nothing written")
+    return ProfileContent(payloads, npw, nborrowed)
+
+
 def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
     """The profile holding WORDS' items; no WORD at a terminal: the pick."""
     if output and os.path.lexists(output):
@@ -964,51 +1074,8 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
             return 0
         chosen = got
     PHASE[0] = "reading the passwords from the keychain"
-    payloads: list[dict[str, object]] = []
-    skipped: list[str] = []
-    where = {"login": 0, "System": 0}
-    wifis = [i for i in chosen if isinstance(i, Wifi)]
-    for w in wifis:
-        s = wifi_password(w.ssid)
-        if s is None:
-            skipped.append(w.ssid)
-            continue
-        where[s.keychain] += 1
-        payloads.append(wifi_payload(w, s.value, c.id_prefix))
-    npw = len(payloads)
-    nborrowed = 0
-    items = keychain_items() if any(isinstance(i, (Mail, Dav)) for i in chosen) else []
-    if wifis:
-        info(f" >>> wifi: {npw} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
-    if skipped:
-        info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
-    for i in chosen:
-        if isinstance(i, Mail):
-            s = i.smtp[0]
-            pin, pout = borrowed_password(items, i.imap_host, i.user), borrowed_password(items, s.host, s.user)
-            nborrowed += (pin is not None) + (pout is not None)
-            payloads.append(mail_payload(i, pin.value if pin else None, pout.value if pout else None, c.id_prefix))
-            info(f" >>> mail {i.address}: {i.protocol} {server(i.imap_host, i.imap_port, i.imap_ssl)}, "
-                 f"SMTP {server(s.host, s.port, s.ssl)}")
-            for what, scheme, user in (("incoming", i.imap_auth, i.user), ("outgoing", i.smtp[0].auth, i.smtp[0].user)):
-                if not email_auth(scheme, user)[1]:
-                    warn(f"mail {i.address}: its {what} server's authentication '{scheme}' has no profile key -- "
-                         f"written as EmailAuthPassword")
-            steps = by_hand(i)
-            if steps:
-                warn(f"mail {i.address}: a profile takes one address and one outgoing server; add the rest by hand: "
-                     f"Settings > Apps > Mail > Mail Accounts > {i.address} >"
-                     + "".join(f"\n       {x}" for x in steps))
-            info(f" >>> mail {i.address}: " + (f"{said('incoming ', pin)}; {said('outgoing ', pout)}" if pin or pout
-                                                 else "no password in the profile -- the phone asks for it at install"))
-        elif isinstance(i, Dav):
-            pw = borrowed_password(items, i.host, i.user)
-            nborrowed += pw is not None
-            payloads.append(dav_payload(i, pw.value if pw else None, c.id_prefix))
-            info(f" >>> {i.kind} {i.user}: {detail(i)}; " + (said("", pw) if pw else
-                 "no password in the profile -- the phone asks for it at install"))
-    if not payloads:
-        err("010", "no picked network has a readable password, and no account is picked -- nothing written")
+    keys = keychain_items() if any(not isinstance(i, Wifi) for i in chosen) else []
+    content = build_payloads(chosen, c.id_prefix, keys)
     PHASE[0] = "writing the profile"
     os.umask(0o077)
     computer = computer_name()
@@ -1019,22 +1086,66 @@ def cmd_build(c: Conf, iface: str, words: list[str], output: str) -> int:
         folder = tempfile.mkdtemp(prefix=f"{NAME}.")
         path = os.path.join(folder, computer.replace("/", "-") + ".mobileconfig")
     try:
-        write_profile(path, profile(payloads, f"From {computer}", c.id_prefix))
+        write_profile(path, profile(content.payloads, f"From {computer}", c.id_prefix))
     except Err:
         if folder:
             os.rmdir(folder)
         raise
-    n = len(payloads)
+    n = len(content.payloads)
     out(f" >>> {n} payload{'' if n == 1 else 's'} written to {path} [plutil ok]")
-    if npw + nborrowed:
-        n = npw + nborrowed
-        kinds = ", ".join(f"{k} {v}" for k, v in (("wifi", npw), ("borrowed", nborrowed)) if v)
+    if content.wifi_passwords + content.borrowed_passwords:
+        n = content.wifi_passwords + content.borrowed_passwords
+        kinds = ", ".join(f"{k} {v}" for k, v in (("wifi", content.wifi_passwords),
+                                                      ("borrowed", content.borrowed_passwords)) if v)
         info(f"     > it holds {n} password{'' if n == 1 else 's'} [{kinds}]: AirDrop it to the iPhone, "
              f"never mail it, and install it there")
     else:
         info("     > it holds no password: AirDrop it to the iPhone and install it there")
     PHASE[0] = "asking whether the profile is installed"
     offer_removal(path, folder)
+    return 0
+
+
+def cmd_build_profiles(c: Conf, iface: str, source: str) -> int:
+    """Build all named profiles together in one private folder, with no picker or cleanup prompt."""
+    selections = read_profile_selections(source, read_mac(c, iface).items)
+    PHASE[0] = "reading the passwords from the keychain"
+    has_accounts = any(not isinstance(i, Wifi) for selection in selections for i in selection.items)
+    keys = keychain_items() if has_accounts else []
+    profiles: list[tuple[ProfileSelection, dict[str, object]]] = []
+    has_passwords = False
+    for selection in selections:
+        info(f" >>> [{selection.target}]: {counts(selection.items)}")
+        prefix = f"{c.id_prefix}.{selection.filename_stem}"
+        content = build_payloads(selection.items, prefix, keys, selection.target)
+        assert len(content.payloads) == len(selection.items)
+        has_passwords |= bool(content.wifi_passwords or content.borrowed_passwords)
+        profiles.append((selection, profile(content.payloads, selection.target, prefix)))
+    PHASE[0] = "writing the profiles"
+    folder = Path(tempfile.mkdtemp(prefix=f"{NAME}."))
+    written_lines: list[str] = []
+    completed = False
+    try:
+        for selection, document in profiles:
+            path = folder / f"{selection.filename_stem}.mobileconfig"
+            write_profile(str(path), document)
+            n = len(selection.items)
+            written_lines.append(
+                f" >>> [{selection.target}] {n} payload{'' if n == 1 else 's'} written to {path} [plutil ok]"
+            )
+        completed = True
+    finally:
+        if not completed:
+            shutil.rmtree(folder)
+    for line in written_lines:
+        out(line)
+    if has_accounts:
+        warn("Before installing on a Mac, check System Settings > Internet Accounts for the selected accounts. "
+             "macOS handling of an existing account is unverified.")
+    if has_passwords:
+        info("     > Profiles contain plain-text passwords. AirDrop each file to the devices on its line. "
+             "Never mail it.")
+    info(f"     > once installed: rm -r {shlex.quote(str(folder))}")
     return 0
 
 
@@ -1077,6 +1188,7 @@ def version_string() -> str:
 
 USAGE: Final = """\
 usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
+       my-mobileconfig [<OPTION>...] build --profiles <FILE>
        my-mobileconfig [<OPTION>...] list
 
   list           what this Mac can put into a profile, one numbered line
@@ -1088,6 +1200,12 @@ usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
                  no terminal: an error. A network goes in with its
                  password; an account with the one another program keeps
                  for its server and user, else without (the phone asks).
+
+  --profiles <FILE>
+                 build one profile per [target devices] section in FILE,
+                 with one named selector per line. Blank lines and lines
+                 starting with # are ignored. The files go in a private
+                 temp folder. Use with build, without ITEMs or -o.
 
   <ITEM>         a number as list prints it, a range (3-7), or
                  wifi | wifi:<SSID> | mail | mail:<ADDRESS>
@@ -1171,11 +1289,11 @@ def _main(args: list[str]) -> int:
         if len(args) > 2:
             err("018", f"--create-config takes one FILE at most, got {len(args) - 1}", 2)
         return create_config(args[1] if len(args) > 1 else "")
-    verb, words, output, iface, config = "", list[str](), "", "", ""
+    verb, words, output, iface, config, profiles = "", list[str](), "", "", "", ""
     k = 0
     while k < len(args):
         a = args[k]
-        if a in ("-o", "--interface", "--config"):
+        if a in ("-o", "--interface", "--config", "--profiles"):
             if k + 1 >= len(args) or not args[k + 1]:
                 err("018", f"{a} needs a value -- `{NAME} --help`", 2)
             v = args[k + 1]
@@ -1183,6 +1301,8 @@ def _main(args: list[str]) -> int:
                 output = v
             elif a == "--interface":
                 iface = v
+            elif a == "--profiles":
+                profiles = v
             else:
                 config = v
             k += 2
@@ -1201,11 +1321,15 @@ def _main(args: list[str]) -> int:
     verb = verb or "build"
     if verb == "list" and (words or output):
         err("019", f"list takes no ITEM and no -o: {' '.join(words + ([f'-o {output}'] if output else []))}", 2)
+    if profiles and (verb != "build" or words or output):
+        err("034", "--profiles is for build without ITEMs or -o", 2)
     PHASE[0] = "reading the config"
     c = read_conf(config)
     PHASE[0] = f"running {verb}"
     if verb == "list":
         return cmd_list(c, iface)
+    if profiles:
+        return cmd_build_profiles(c, iface, profiles)
     return cmd_build(c, iface, words, output)
 
 
@@ -1800,6 +1924,88 @@ def t_accounts_borrowed(t: T) -> None:
            "[password: 8 chars, BusyCal - dav.example.org (me), login keychain]" in e), (False, True))
 
 
+def t_build_profiles(t: T) -> None:
+    network = "Home Network #4711"
+    t.nets(network, *(f"Other network {n}" for n in range(84)))
+    t.key(network, "pw-home")
+    t.key("Other network 0", "pw-other")
+    addresses = (
+        "primary@example.org", "personal@example.net", "desktop@example.org",
+        "excluded@example.org", "excluded@example.net",
+    )
+    smtp = cast(list[object], mail_account()["smtp"])[0]
+    t.my_mail([
+        mail_account(uuid=f"A{number}", address=address, enabled=number != 0, aliases=[], smtp=[smtp])
+        for number, address in enumerate(addresses)
+    ])
+    accounts_db(t, [
+        (1, "com.apple.account.CardDAV", None, 1, addresses[0], {"Hostname": "dav.example.org"}),
+        (2, "com.apple.account.CalDAV", None, 1, addresses[0], {"Hostname": "dav.example.org"}),
+    ])
+    selections = (
+        f"# Profiles for my devices\n[All devices]\nmail:{addresses[0]}\nmail:{addresses[1]}\n"
+        f"carddav:{addresses[0]}\ncaldav:{addresses[0].upper()}\nwifi:{network}\n"
+        f"\n[iPad and Macs]\nmail:{addresses[2]}\n"
+    )
+    source = t.write("profiles.txt", selections)
+    rc, output, stderr = t.run("build", "--profiles", source, plant="tty")
+    paths = sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))
+    t.is_("build --profiles: one run, two named profiles, no pick or input prompt",
+          (rc, [path.name for path in paths], "5 payloads written" in output, "1 payload written" in output,
+           "[All devices]" in output, "[iPad and Macs]" in output, "what goes into" in output, "\n > " in output),
+          (0, ["all-devices.mobileconfig", "ipad-and-macs.mobileconfig"], True, True, True, True, False, False))
+    if len(paths) != 2:
+        return
+    profiles = [t.profile(str(path)) for path in paths]
+    got = [
+        {str(p.get("SSID_STR") or p.get("EmailAddress") or
+             p.get("CardDAVUsername") or p.get("CalDAVUsername")) + " " + str(p.get("PayloadType"))
+         for p in payloads_in(prof)}
+        for prof in profiles
+    ]
+    t.is_("ADVERSARIAL: all devices get exactly five, iPad and Macs exactly one extra",
+          got, [
+              {f"{network} com.apple.wifi.managed", f"{addresses[0]} com.apple.mail.managed",
+               f"{addresses[1]} com.apple.mail.managed", f"{addresses[0]} com.apple.carddav.account",
+               f"{addresses[0]} com.apple.caldav.account"},
+              {f"{addresses[2]} com.apple.mail.managed"},
+          ])
+    calls = Path(t.p("security.calls")).read_text()
+    t.is_("build --profiles: the inventory has 85 Wi-Fi networks but only the selected password is requested",
+          ([line for line in calls.splitlines() if line.startswith("find-generic-password")],
+           calls.count("dump-keychain ")),
+          ([f"find-generic-password login  {network}"], 2))
+    t.is_("build --profiles: separate installation identities and private output",
+          ([prof["PayloadIdentifier"] for prof in profiles], len({str(prof["PayloadUUID"]) for prof in profiles}),
+           [path.stat().st_mode & 0o777 for path in paths], paths[0].parent.stat().st_mode & 0o777),
+          (["local.my-mobileconfig.all-devices", "local.my-mobileconfig.ipad-and-macs"], 2, [0o600, 0o600], 0o700))
+    rc, retry_output, _ = t.run("build", "--profiles", source)
+    retry_path = written(retry_output)
+    retry_folder = Path(retry_path).parent if retry_path else None
+    rebuilt = sorted(retry_folder.glob("*.mobileconfig")) if retry_folder else []
+    t.is_("build --profiles: a rebuild keeps both profiles' UUIDs",
+          (rc, [t.profile(str(path))["PayloadUUID"] for path in rebuilt]),
+          (0, [prof["PayloadUUID"] for prof in profiles]))
+    t.is_("build --profiles: account builds say what to check on a Mac before installing",
+          "check System Settings > Internet Accounts" in stderr, True)
+    previous = sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))
+    rc, _, error = t.run("build", "--profiles", t.write("bad.txt", selections + "wifi:Missing\n"))
+    t.is_("build --profiles: an unavailable selector in the second list names its line, writes neither",
+          (rc, "bad.txt:11" in error, "wifi:Missing" in error,
+           sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))),
+          (1, True, True, previous))
+    rc, _, error = t.run("build", "--profiles", t.write("no-key.txt",
+                         selections.replace(f"wifi:{network}", "wifi:Other network 1")))
+    t.is_("build --profiles: a selected Wi-Fi network without a readable password stops both profiles",
+          (rc, "Other network 1" in error, sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))),
+          (1, True, previous))
+    t.write("sys/plutil", '#!/bin/dash\ncase "$3" in */ipad-and-macs.mobileconfig.part) exit 1 ;; esac\n', 0o755)
+    rc, _, error = t.run("build", "--profiles", source)
+    t.is_("build --profiles: a write failure on the second profile removes the entire new batch",
+          (rc, error.startswith("ERROR 008"), sorted(Path(t.p("tmp")).glob("*/*"))),
+          (1, True, previous))
+
+
 def t_build_refuse(t: T) -> None:
     out1 = t.write("exists.mobileconfig", "mine\n")
     rc, _, e = t.run("build", "wifi", "-o", out1)
@@ -1916,6 +2122,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("build accounts: mail and CardDAV payloads without a password, the step by hand, an unknown auth named, "
      "off in Mail listed", t_build_accounts),
     ("account: another program's keychain item for its host and user, never the user alone", t_accounts_borrowed),
+    ("build profiles: the saved device lists, exact contents, stable identifiers and private files", t_build_profiles),
     ("build: an existing -o, no ITEM off a terminal, no password and no account, plutil refusing", t_build_refuse),
     ("build: the default folder 0700, the file 0600", t_write_mode),
     ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),

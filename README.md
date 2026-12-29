@@ -1,13 +1,14 @@
 # my-mobileconfig
 
-An Apple configuration profile from this Mac: one `.mobileconfig` that sets up an iPhone or iPad with what the Mac
-already knows.
+Apple configuration profiles for iPhone, iPad and Mac, built from the accounts and Wi-Fi networks on this Mac.
 
     my-mobileconfig list          what could go into a profile, numbered
     my-mobileconfig               at a terminal: pick, then write
     my-mobileconfig build wifi    every remembered Wi-Fi network, its password included
     my-mobileconfig build mail:me@example.org carddav
                                   one mail account and every CardDAV account
+    my-mobileconfig build --profiles profiles.txt
+                                  one profile per device group in the file
 
 `list` shows four kinds: `wifi` (each remembered network), `mail` (a Mail.app account: its address, its aliases,
 its incoming and its outgoing servers; `off in Mail` when it is switched off there), `carddav` and `caldav`. The
@@ -19,21 +20,40 @@ add by hand on the phone -- the aliases and the other SMTP servers. A server aut
 written as a password, and named. An iCloud contacts or calendar account is left out (the phone gets it from its
 Apple ID), and so is a calendar subscribed by URL.
 
-Passwords are read from the keychain at build; macOS asks once per item. A network's: the login keychain, then the
-System keychain; a network without a readable one is left out, and named. macOS keeps a mail, CardDAV or CalDAV
-account's own password where `security` does not reach, so an account takes the one another program keeps for the
-same server and user (BusyCal, BusyContacts, Carbon Copy Cloner, ...), never one that matches the user name alone;
-an account with none goes in without it, and the phone asks for it at install. `build` names which.
+Build reads Wi-Fi passwords from the login keychain, then the System keychain. A single-profile build skips
+networks without readable passwords and names them. For mail, CardDAV or CalDAV, the tool uses a password another
+program keeps for the same server and user. If it finds none, the device asks for one at install.
 
-**The profile holds its passwords in PLAIN TEXT.** It is written 0600 into a new 0700 temp folder. AirDrop it to
-the phone, never mail it or put it in a cloud folder; install it there (Settings, "Profile Downloaded"); then
-delete it -- at a terminal my-mobileconfig asks and removes it (`rm`, not the Trash), else it prints the `rm`. It is
-neither signed (iOS shows "Unverified") nor encrypted: iOS decrypts a profile only with a certificate already on
-the device, which a phone without MDM has not.
+**Profiles hold passwords in plain text.** The files are mode 0600 in the default private folder (0700).
+AirDrop them to the intended devices. Avoid email and cloud folders. Delete the files after installation. An
+interactive single-profile build offers to delete its file. The profiles are unsigned and unencrypted.
 
-The profile stays installed: removing it on the phone removes every network and account it brought. Every build
-carries the same identifier (`ID_PREFIX`), so installing a new profile replaces the one before -- build it with
-everything the phone should get.
+The profile stays installed. Removing it also removes the networks and accounts it brought.
+A single-profile build uses `ID_PREFIX` as its identifier, so rebuilding it replaces the previous profile when
+installed.
+
+## Profiles for several device groups
+
+In `profiles.txt`, write each device group in brackets, then one named selector per line. Use the names from
+`my-mobileconfig list`. Blank lines and lines starting with `#` are ignored.
+
+    [All devices]
+    wifi:Home Network
+    mail:personal@example.org
+
+    [iPad and Macs]
+    mail:work@example.org
+
+`build --profiles profiles.txt` writes `all-devices.mobileconfig` and `ipad-and-macs.mobileconfig` in one private
+temporary folder and labels each file with its intended devices. In this example, the iPhone gets the first file.
+The iPad and Macs get both. Keep each target name stable when rebuilding. Its file name stem is appended to
+`ID_PREFIX` so the two profiles can coexist and each rebuild replaces its own profile.
+
+Both lists must resolve before the tool reads passwords. If a selected Wi-Fi network has no readable password,
+the command stops before writing any profile. It prints the cleanup command for use after transfer and installation.
+
+Before installing on a Mac, check System Settings > Internet Accounts for the selected accounts. macOS handling
+of an account already present on the Mac has yet to be verified.
 
 **Needs:** [my-mail](https://github.com/Tormen/my-mail) v0.33 or later for the mail part: its
 `apple-mail --json` lists the Mac's Mail.app accounts. Without it Wi-Fi, CardDAV and CalDAV are still listed, and
@@ -41,7 +61,7 @@ the mail part says my-mail is missing.
 
 Configuration (`--create-config` writes one; searched as every my-* tool's):
 
-    ID_PREFIX="local.my-mobileconfig"   the profile's identifier; a payload's is <ID_PREFIX>.<kind>.<name>
+    ID_PREFIX="local.my-mobileconfig"   the base for profile and payload IDs
     SKIP_SSIDS="Guest-Free;eduroam"     networks never exported, ';'-separated
 
 ## Learned
