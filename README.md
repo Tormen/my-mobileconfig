@@ -13,7 +13,9 @@ Apple configuration profiles for iPhone, iPad and Mac, built from the accounts a
 `list` shows four kinds: `wifi` (each remembered network), `mail` (a Mail.app account: its address, its aliases,
 its incoming and its outgoing servers; `off in Mail` when it is switched off there), `carddav` and `caldav`. The
 accounts are those of the Mac's main user: `MY_HOME` in `/LINKS/default/site.conf`, else the user running it. The
-pick proposes every network and no account. `my-mobileconfig -h` has the options and the pick's keys.
+pick proposes every network and no account. If an editor line is rejected, the pick shows its line number.
+Press `e` to reopen and correct the draft. `q` waits for a valid choice and `Q` asks before discarding the draft.
+`my-mobileconfig -h` has the options and the pick's keys.
 
 A mail payload holds one address and one outgoing server (Apple's keys, below), so `build` prints what is left to
 add by hand on the phone -- the aliases and the other SMTP servers. A server authentication with no profile key is

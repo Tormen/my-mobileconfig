@@ -676,9 +676,9 @@ def cmd_list(c: Conf, iface: str) -> int:
 PICK_HELP: Final = """\
 |   a number, a range (3-7) or an ITEM (wifi, mail:<ADDRESS>, all, ...) toggles it
 |   o  take the proposal (every Wi-Fi network)
-|   e  edit the choice as ITEM lines in $EDITOR
-|   q  write the profile
-|   Q  cancel: nothing is written (asks first when the proposal was changed)
+|   e  edit the ITEM lines in $EDITOR or reopen a rejected draft
+|   q  write the profile once the choice is valid
+|   Q  cancel (asks before discarding changes or an editor draft)
 |   ?  this help"""
 
 
@@ -693,6 +693,7 @@ def ask(prompt: str) -> str | None:
 def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Item] | None:
     """The interactive choice, starting from PROPOSAL; None when cancelled."""
     chosen = set(proposal)
+    draft: str | None = None
 
     def marks() -> list[str]:
         return ["|   [x]" if i in chosen else "|   [ ]" for i in items]
@@ -703,18 +704,24 @@ def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Ite
     out("| digits/range/ITEM toggle  o proposal  e edit  q write  Q cancel  ?")
     while True:
         a = ask(" > ")
-        if a is None or a == "Q":
+        if a is None:
+            return None
+        if a == "Q":
             n = len(chosen ^ set(proposal))
-            if a is None or not n:
-                return None
-            y = ask(f"| Are you sure that you want to discard {n} change{'' if n == 1 else 's'} and quit? (y/n) ")
-            if y is None or y == "y":
+            discarded = [f"{n} change{'' if n == 1 else 's'}"] if n else []
+            if draft is not None:
+                discarded.append("the editor draft")
+            if not discarded or ask(f"| Are you sure that you want to discard {' and '.join(discarded)} "
+                                    "and quit? (y/n) ") in (None, "y"):
                 return None
             continue
         if a == "q":
-            if chosen:
+            if draft is not None:
+                out("| the editor draft has an invalid line. Press e to correct it or Q to cancel")
+            elif chosen:
                 return [i for i in items if i in chosen]
-            out("| nothing is picked -- pick an item, or Q cancels")
+            else:
+                out("| nothing is picked -- pick an item, or Q cancels")
             continue
         if a == "?":
             out(PICK_HELP)
@@ -725,8 +732,14 @@ def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Ite
             if a == "o":
                 changed, chosen = list(items), set(proposal)
             elif a == "e":
-                want = edit_choice(items, chosen)
-                changed, chosen = list(items), set(want)
+                if draft is None:
+                    draft = "# One ITEM per line. Start comments with #.\n"
+                    draft += "".join(f"# {selector(i)}\n" for i in items if i not in chosen)
+                    draft += "".join(f"{selector(i)}\n" for i in items if i in chosen)
+                draft = edit_choice(draft)
+                chosen = edited_items(draft, items)
+                draft = None
+                changed = list(items)
             else:
                 changed = parse_items(a.split(), items)
                 chosen ^= set(changed)
@@ -739,25 +752,32 @@ def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Ite
                 out(all_lines[k])
 
 
-def edit_choice(items: Sequence[Item], chosen: set[Item]) -> list[Item]:
-    """e: the choice as ITEM lines in $EDITOR (vi); what is saved is the new choice."""
+def edit_choice(draft: str) -> str:
+    """Open the draft in the user's editor and return the saved text."""
     fd, path = tempfile.mkstemp(prefix=f"{NAME}-pick.", suffix=".txt")
     try:
-        with os.fdopen(fd, "w") as fh:
-            fh.write("# one ITEM a line; a line starting # is not read. Not in the list:\n")
-            fh.write("".join(f"# {selector(i)}\n" for i in items if i not in chosen))
-            fh.write("".join(f"{selector(i)}\n" for i in items if i in chosen))
+        with os.fdopen(fd, "w", newline="") as fh:
+            fh.write(draft)
         editor = shlex.split(os.environ.get("EDITOR", "") or "vi")
         subprocess.run([*editor, path])
-        with open(path) as fh:
-            words = [ln.strip() for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
+        with open(path, newline="") as fh:
+            return fh.read()
     finally:
         os.remove(path)
-    return [i for i in items if i in set(sum((parse_one(w, items) for w in words), list[Item]()))]
 
 
-def parse_one(word: str, items: Sequence[Item]) -> list[Item]:
-    return parse_items([word], items)
+def edited_items(draft: str, items: Sequence[Item]) -> set[Item]:
+    """Resolve the editor lines or name the exact line the user needs to fix."""
+    chosen: set[Item] = set()
+    for number, line in enumerate(draft.splitlines(), start=1):
+        word = line.strip()
+        if not word or word.startswith("#"):
+            continue
+        try:
+            chosen.update(parse_items([word], items))
+        except Err as e:
+            raise Err(e.code, f"editor line {number}: {e.msg} -- e reopens the draft", e.exit_code) from e
+    return chosen
 
 
 # ---------------------------------------------------------------------------
@@ -1226,9 +1246,9 @@ usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
                  the tests inside the tool
 
 The pick: a number, a range or an ITEM toggles it; o takes the proposal
-(every Wi-Fi network); e edits the choice as ITEM lines in $EDITOR;
-q writes the profile; Q cancels (asks first when the proposal was
-changed); ? this help.
+(every Wi-Fi network); e edits the ITEM lines in $EDITOR. A rejected
+line is numbered and e reopens the draft. q writes a valid choice;
+Q cancels and asks before discarding changes or a draft; ? this help.
 
 The profile holds its passwords in PLAIN TEXT: AirDrop it, never mail it;
 delete it once installed.
@@ -2064,6 +2084,45 @@ def t_pick(t: T) -> None:
           (rc, ssids_in(t.profile(t.p("d.mobileconfig"))) if rc == 0 else o), (0, ["Office"]))
 
 
+def t_pick_editor_retry(t: T) -> None:
+    t.key("HomeNet", "pw1")
+    t.key("Office", "pw2")
+    t.my_mail([mail_account()])
+    rejected = t.write(
+        "rejected.txt", "# All my devices\n\nwifi:Office\nFOR ALL MY DEVICES:\nmail:me@example.org\n"
+    )
+    result = t.p("draft-check")
+    editor = t.write("bin/retry-editor", f"""#!/bin/dash
+set -e
+if [ -f {shlex.quote(result)} ]; then
+    if cmp -s {shlex.quote(rejected)} "$1"; then
+        printf '%s\n' preserved > {shlex.quote(result)}
+    else
+        printf '%s\n' lost > {shlex.quote(result)}
+    fi
+    sed 's/^FOR ALL MY DEVICES:$/# &/' "$1" > "$1.corrected"
+    mv "$1.corrected" "$1"
+else
+    printf '%s\n' first > {shlex.quote(result)}
+    cat {shlex.quote(rejected)} > "$1"
+fi
+""", 0o755)
+    output = t.p("retry.mobileconfig")
+    rc, shown, _ = t.run("build", "-o", output, plant="tty", stdin="e\ne\nq\nn\n", env={"EDITOR": editor})
+    t.is_("ADVERSARIAL: e reopens the exact draft after FOR ALL MY DEVICES: was rejected on line 4",
+          (rc, "ERROR 004: editor line 4: no item FOR ALL MY DEVICES:" in shown, open(result).read().strip()),
+          (0, True, "preserved"))
+    t.is_("pick: the corrected draft selects exactly Office and the mail account",
+          types_in(t.profile(output)) if os.path.isfile(output) else [], ["wifi:Office", "mail:me@example.org"])
+    os.remove(result)
+    cancelled = t.p("cancelled.mobileconfig")
+    rc, shown, _ = t.run("build", "-o", cancelled, plant="tty", stdin="e\nq\nQ\nn\nQ\ny\n",
+                         env={"EDITOR": editor})
+    t.is_("pick: q with a rejected draft keeps editing available, Q confirms discarding it",
+          (rc, shown.count("discard the editor draft and quit? (y/n)"), os.path.lexists(cancelled)),
+          (0, 2, False))
+
+
 def t_remove(t: T) -> None:
     t.key("HomeNet", "pw1")
     rc, o, _ = t.run("build", "wifi", plant="tty", stdin="y\n")
@@ -2126,6 +2185,7 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
     ("build: an existing -o, no ITEM off a terminal, no password and no account, plutil refusing", t_build_refuse),
     ("build: the default folder 0700, the file 0600", t_write_mode),
     ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),
+    ("pick editor: a rejected heading names its line and e reopens the exact draft", t_pick_editor_retry),
     ("remove: y removes the profile and its folder, n keeps it", t_remove),
     ("Ctrl-C at the pick: rc 130, one line, no traceback", t_interrupt),
     ("an unexpected error: rc 70, the trace in a file", t_unexpected),
