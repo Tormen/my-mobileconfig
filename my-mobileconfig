@@ -10,6 +10,7 @@ Stdlib only: -I keeps PYTHONPATH and the user's site out, -S skips site.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -23,6 +24,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import uuid
 from collections.abc import Callable, Sequence
@@ -682,12 +684,34 @@ PICK_HELP: Final = """\
 |   ?  this help"""
 
 
-def ask(prompt: str) -> str | None:
-    """One answer line from the person; None at the end of the input."""
+def typed_line(prompt: str) -> str | None:
+    """The line the person types, exactly; None at the end of the input."""
     sys.stdout.write(prompt)
     sys.stdout.flush()
     line = sys.stdin.readline()
-    return line.rstrip("\n").strip() if line else None
+    return line.rstrip("\n") if line else None
+
+
+def ask(prompt: str) -> str | None:
+    """One answer from the person, the blanks around it dropped; None at the end of the input."""
+    line = typed_line(prompt)
+    return None if line is None else line.strip()
+
+
+def hidden_line(prompt: str) -> str | None:
+    """typed_line, never shown: a terminal's echo is off while it is typed, and back on after Ctrl-C too."""
+    if not sys.stdin.isatty():
+        return typed_line(prompt)
+    fd = sys.stdin.fileno()
+    shown = termios.tcgetattr(fd)
+    hidden = [*shown]
+    hidden[3] &= ~termios.ECHO
+    try:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, hidden)
+        return typed_line(prompt)
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, shown)
+        out("")
 
 
 def pick(host: str, items: Sequence[Item], proposal: Sequence[Item]) -> list[Item] | None:
@@ -785,24 +809,58 @@ def edited_items(draft: str, items: Sequence[Item]) -> set[Item]:
 
 @dataclass(frozen=True)
 class Secret:
-    """A password, the keychain it came from and, when borrowed, the label of the item it was; never printed."""
+    """A password, where it came from and, when borrowed, the label of the item it was; never printed."""
     value: str = field(repr=False)
-    keychain: Literal["login", "System"]
+    source: Literal["login", "System", "typed"]
     label: str = ""
 
 
-def wifi_password(ssid: str) -> Secret | None:
-    """SSID's password from the login keychain, then the System one; None: neither gives it (open, 802.1X,
-    or the prompt denied). It comes back on security's stdout: never an argument, never logged."""
-    for where, extra in (("login", []), ("System", [SYSTEM_KEYCHAIN])):
+@dataclass(frozen=True)
+class NoSecret:
+    """Why there is no password: one reason per keychain asked, with security's own status."""
+    why: tuple[str, ...]
+
+
+# security's exit status is the last byte of macOS' own error number: -25300, -128, -25308, -25293.
+SECURITY_SAYS: Final = {44: "no such item", 128: "denied at macOS' dialog", 36: "macOS could not ask",
+                        51: "wrong password at macOS' dialog"}
+
+
+def wifi_password(ssid: str) -> Secret | NoSecret:
+    """SSID's password from the login keychain, then the System one. It comes back on security's stdout:
+    never an argument, never logged."""
+    why: list[str] = []
+    keychains: tuple[tuple[Literal["login", "System"], list[str]], ...] = (("login", []), ("System", [SYSTEM_KEYCHAIN]))
+    for where, extra in keychains:
         p = run([tools["security"], "find-generic-password", "-D", "AirPort network password", "-a", ssid, "-w",
                  *extra])
         value = p.stdout.rstrip("\n")
         if p.returncode == 0 and value:
             dbg(f"{ssid}: [password: {len(value)} chars, {where} keychain]")
-            return Secret(value, "login" if where == "login" else "System")
-        dbg(f"{ssid}: no password in the {where} keychain [security rc {p.returncode}]")
-    return None
+            return Secret(value, where)
+        said_rc = SECURITY_SAYS.get(p.returncode, "no password" if p.returncode == 0 else "not readable")
+        why.append(f"{where} keychain: {said_rc} [security rc {p.returncode}]")
+    return NoSecret(tuple(why))
+
+
+@functools.cache
+def typed_wifi_password(ssid: str, why: tuple[str, ...]) -> Secret | NoSecret:
+    """SSID's password as the person at the terminal types it, hidden and twice, asked once a run; Return
+    alone gives none. A mistyped one would show only on the device, after the install."""
+    before, PHASE[0] = PHASE[0], f"asking for the password of Wi-Fi {ssid}"
+    out(f"| Wi-Fi {ssid}: this Mac gives no password for it")
+    for part in why:
+        out(f"|   {part}")
+    out("| Type it: it goes into the profile and nowhere else. Return alone stops, nothing written")
+    while True:
+        value = hidden_line("| password (hidden) > ")
+        if not value:
+            return NoSecret((*why, "none typed"))
+        if hidden_line("| once more > ") == value:
+            break
+        out("| the two differ -- type it again")
+    PHASE[0] = before
+    return Secret(value, "typed")
 
 
 @dataclass(frozen=True)
@@ -883,7 +941,7 @@ def borrowed_password(items: Sequence[KeyItem], host: str, user: str | None) -> 
 
 def said(what: str, s: Secret | None, password_prompt: str) -> str:
     """How build names one password of an account: where it came from, or that the phone asks."""
-    return (f"{what}password from {s.label} [{s.keychain}]" if s else
+    return (f"{what}password from {s.label} [{s.source}]" if s else
             f"no {what}password in the profile ({password_prompt})")
 
 
@@ -1025,24 +1083,28 @@ def build_payloads(chosen: Sequence[Item], prefix: str, items: Sequence[KeyItem]
                    target: str = "") -> ProfileContent:
     """Collect the payloads and report their passwords. A named profile requires every selected network."""
     payloads: list[dict[str, object]] = []
-    skipped: list[str] = []
-    where = {"login": 0, "System": 0}
+    skipped: dict[tuple[str, ...], list[str]] = {}          # why no password was read -> the networks
+    where = {"login": 0, "System": 0, "typed": 0}
     wifis = [i for i in chosen if isinstance(i, Wifi)]
     for w in wifis:
         s = wifi_password(w.ssid)
-        if s is None:
-            skipped.append(w.ssid)
+        if isinstance(s, NoSecret) and target and at_terminal():
+            s = typed_wifi_password(w.ssid, s.why)
+        if isinstance(s, NoSecret):
+            if target:
+                err("033", f"[{target}]: no Wi-Fi password for {w.ssid} -- no profiles written\n"
+                           f"  {', '.join(s.why)}" + ("" if at_terminal() else "\n  at a terminal, build asks for it"))
+            skipped.setdefault(s.why, []).append(w.ssid)
             continue
-        where[s.keychain] += 1
+        where[s.source] += 1
         payloads.append(wifi_payload(w, s.value, prefix))
     npw = len(payloads)
     nborrowed = 0
     if wifis:
-        info(f" >>> wifi: {npw} of {len(wifis)} networks [login {where['login']}, System {where['System']}]")
-    if skipped:
-        if target:
-            err("033", f"[{target}]: no readable Wi-Fi password for {', '.join(skipped)} -- no profiles written")
-        info(f"     > skipped {', '.join(skipped)} (no readable password: open, 802.1X or the prompt denied)")
+        sources = ", ".join(f"{source} {n}" for source, n in where.items() if n)
+        info(f" >>> wifi: {npw} of {len(wifis)} networks" + (f" [{sources}]" if sources else ""))
+    for why, ssids in skipped.items():
+        info(f"     > skipped {', '.join(ssids)} (no readable password: {', '.join(why)})")
     password_prompt = ("the device" if target else "the phone") + " asks for it at install"
     for i in chosen:
         if isinstance(i, Mail):
@@ -1225,7 +1287,9 @@ usage: my-mobileconfig [<OPTION>...] [build [<ITEM>...]]
                  build one profile per [target devices] section in FILE,
                  with one named selector per line. Blank lines and lines
                  starting with # are ignored. The files go in a private
-                 temp folder. Use with build, without ITEMs or -o.
+                 temp folder. Use with build, without ITEMs or -o. Asks
+                 at the terminal, hidden, for the password of a selected
+                 network no keychain gives; without a terminal it stops.
 
   <ITEM>         a number as list prints it, a range (3-7), or
                  wifi | wifi:<SSID> | mail | mail:<ADDRESS>
@@ -1402,7 +1466,7 @@ esac
 
 # The keychain from {d}: dump-keychain [<keychain>] prints {d}/dump.login or dump.System; a password comes from
 # {d}/kc.<login|System>/<name>: <SSID> (-D ... -a <SSID>), inet:<host>:<user> (find-internet-password -s -a),
-# genp:<service> (find-generic-password -s).
+# genp:<service> (find-generic-password -s). <name>.rc beside it: security ends with that status, no password.
 SECURITY: Final = """\
 #!/bin/dash
 verb=$1; shift
@@ -1422,6 +1486,7 @@ case $verb in
   find-internet-password) f="inet:$s:$a" ;;
   *) f=$a; [ -z "$s" ] || f="genp:$s" ;;
 esac
+[ ! -f "{d}/kc.$kc/$f.rc" ] || exit "$(cat "{d}/kc.$kc/$f.rc")"
 [ -f "{d}/kc.$kc/$f" ] || {{ echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }}
 cat "{d}/kc.$kc/$f"
 """
@@ -1517,8 +1582,9 @@ class T:
                                   f'cat "{self.p("my-mail.json")}"\n', 0o755)
 
     def proc(self, args: Sequence[str], plant: str = "-", env: dict[str, str] | None = None,
-             stdin: bool = False) -> subprocess.Popen[bytes]:
+             stdin: bool = False, terminal: int | None = None) -> subprocess.Popen[bytes]:
         """PLANT: what test_plant plants, comma-separated, beside the test's site file and fake commands.
+        TERMINAL: a pseudo terminal's end to run it on, in place of the pipes.
         PATH is the test's bin and the system's alone: the real my-mail is never reached. The run is
         `python3 <loader file> ...`, never -c, and keeps MY_ROLLOUT_REACH*."""
         e = {"PATH": self.p("bin") + ":/usr/bin:/bin", "HOME": self.p("home"), "USER": os.environ.get("USER", ""),
@@ -1532,8 +1598,9 @@ class T:
         plants = f"site={self.p('site.conf')},bin={self.p('sys')}" + ("" if plant == "-" else f",{plant}")
         return subprocess.Popen(
             [sys.executable, "-I", "-S", "-B", loader, os.path.realpath(__file__), plants, *args],
-            cwd=self.root, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            stdin=subprocess.PIPE if stdin else subprocess.DEVNULL)
+            cwd=self.root, env=e, stdout=subprocess.PIPE if terminal is None else terminal,
+            stderr=subprocess.PIPE if terminal is None else terminal,
+            stdin=terminal if terminal is not None else subprocess.PIPE if stdin else subprocess.DEVNULL)
 
     def run(self, *args: str, plant: str = "-", env: dict[str, str] | None = None,
             stdin: str | None = None) -> tuple[int, str, str]:
@@ -2019,11 +2086,80 @@ def t_build_profiles(t: T) -> None:
     t.is_("build --profiles: a selected Wi-Fi network without a readable password stops both profiles",
           (rc, "Other network 1" in error, sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))),
           (1, True, previous))
+    t.is_("build --profiles: ... the error gives each keychain's reason with security's status, and the way out",
+          ("login keychain: no such item [security rc 44], System keychain: no such item [security rc 44]" in error,
+           "at a terminal, build asks for it" in error), (True, True))
     t.write("sys/plutil", '#!/bin/dash\ncase "$3" in */ipad-and-macs.mobileconfig.part) exit 1 ;; esac\n', 0o755)
     rc, _, error = t.run("build", "--profiles", source)
     t.is_("build --profiles: a write failure on the second profile removes the entire new batch",
           (rc, error.startswith("ERROR 008"), sorted(Path(t.p("tmp")).glob("*/*"))),
           (1, True, previous))
+
+
+def t_build_typed(t: T) -> None:
+    network = "Home Network #4711"
+    t.nets(f"{network} 2.4", network, "Office")
+    t.key(f"{network} 2.4", "pw-of-the-neighbour")
+    t.key(f"{network}.rc", "128", "System")
+    t.my_mail([mail_account()])
+    source = t.write("profiles.txt", f"[All devices]\nwifi:{network}\n[iPad]\nmail:me@example.org\nwifi:{network}\n")
+
+    def build(stdin: str) -> tuple[int, str, str, list[Path]]:
+        before = set(Path(t.p("tmp")).glob("*/*.mobileconfig"))
+        rc, o, e = t.run("-D", "build", "--profiles", source, plant="tty", stdin=stdin)
+        return rc, o, e, sorted(set(Path(t.p("tmp")).glob("*/*.mobileconfig")) - before)
+
+    rc, o, e, paths = build(" typed pw \n typed pw \n")
+    t.is_("ADVERSARIAL: the Mac remembers the network, no keychain gives its password: typed once, in both profiles, "
+          "blanks kept", (rc, [[p.get("Password") for p in payloads_in(t.profile(str(x))) if "SSID_STR" in p]
+                              for x in paths], o.count("| password (hidden) > ")), (0, [[" typed pw "]] * 2, 1))
+    t.is_("... the question says what for and why; the typed password is shown nowhere",
+          (f"| Wi-Fi {network}: this Mac gives no password for it" in o,
+           "|   login keychain: no such item [security rc 44]" in o,
+           "|   System keychain: denied at macOS' dialog [security rc 128]" in o, "[typed 1]" in o,
+           "typed pw" in o + e), (True, True, True, True, False))
+    rc, o, _, paths = build("pw-one\npw-two\npw-one\npw-one\n")
+    t.is_("two that differ: asked again", (rc, "the two differ" in o, len(paths)), (0, True, 2))
+    for what, typed in (("Return alone", "\n"), ("the end of the input", "")):
+        rc, _, e, paths = build(typed)
+        t.is_(f"{what} stops: ERROR 033, nothing written",
+              (rc, "ERROR 033: [All devices]: no Wi-Fi password" in e, "none typed" in e, len(paths)), (1, True, True, 0))
+
+
+def t_hidden_terminal(t: T) -> None:
+    import pty
+    import select
+    import time
+    network = "Home Network #4711"
+    t.nets(network)
+    source = t.write("profiles.txt", f"[All devices]\nwifi:{network}\n")
+
+    def until(fd: int, shown: bytes, what: bytes) -> bytes:
+        deadline = time.time() + 20
+        while what not in shown and time.time() < deadline:
+            if select.select([fd], [], [], 1)[0]:
+                shown += os.read(fd, 4096)
+        return shown
+
+    for what, second in (("typed", b"pw-secret\n"), ("Ctrl-C", b"")):
+        master, slave = pty.openpty()
+        try:
+            p = t.proc(["build", "--profiles", source], terminal=slave)
+            shown = until(master, b"", b"(hidden) > ")
+            os.write(master, b"pw-secret\n")
+            shown = until(master, shown, b"once more > ")
+            if second:
+                os.write(master, second)
+                shown = until(master, shown, b"once installed")
+            else:
+                p.send_signal(signal.SIGINT)
+            rc = p.wait(timeout=20)
+            t.is_(f"a real terminal, {what}: rc {0 if second else 130}, the password never shown, the echo back on",
+                  (rc, b"once more > " in shown, b"pw-secret" in shown,
+                   bool(termios.tcgetattr(slave)[3] & termios.ECHO)), (0 if second else 130, True, False, True))
+        finally:
+            os.close(master)
+            os.close(slave)
 
 
 def t_build_refuse(t: T) -> None:
@@ -2182,6 +2318,8 @@ TESTS: Final[tuple[tuple[str, Callable[[T], None]], ...]] = (
      "off in Mail listed", t_build_accounts),
     ("account: another program's keychain item for its host and user, never the user alone", t_accounts_borrowed),
     ("build profiles: the saved device lists, exact contents, stable identifiers and private files", t_build_profiles),
+    ("build profiles: a network whose password no keychain gives is asked for, hidden, once", t_build_typed),
+    ("build profiles: the hidden question at a real terminal; Ctrl-C there", t_hidden_terminal),
     ("build: an existing -o, no ITEM off a terminal, no password and no account, plutil refusing", t_build_refuse),
     ("build: the default folder 0700, the file 0600", t_write_mode),
     ("pick: toggle, proposal, q, Q asking only after a change, e's editor", t_pick),

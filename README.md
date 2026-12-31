@@ -23,7 +23,8 @@ written as a password, and named. An iCloud contacts or calendar account is left
 Apple ID), and so is a calendar subscribed by URL.
 
 Build reads Wi-Fi passwords from the login keychain, then the System keychain. A single-profile build skips
-networks without readable passwords and names them. For mail, CardDAV or CalDAV, the tool uses a password another
+networks without readable passwords and names them, each keychain's reason beside `security`'s own exit status
+(`login keychain: no such item [security rc 44]`). For mail, CardDAV or CalDAV, the tool uses a password another
 program keeps for the same server and user. If it finds none, the device asks for one at install.
 
 **Profiles hold passwords in plain text.** The files are mode 0600 in the default private folder (0700).
@@ -51,8 +52,10 @@ temporary folder and labels each file with its intended devices. In this example
 The iPad and Macs get both. Keep each target name stable when rebuilding. Its file name stem is appended to
 `ID_PREFIX` so the two profiles can coexist and each rebuild replaces its own profile.
 
-Both lists must resolve before the tool reads passwords. If a selected Wi-Fi network has no readable password,
-the command stops before writing any profile. It prints the cleanup command for use after transfer and installation.
+Both lists must resolve before the tool reads passwords. If no keychain gives a selected Wi-Fi network's password,
+the command asks for it at the terminal: hidden, twice, once per network. It goes into the profiles and nowhere
+else. Without a terminal, or when Return alone answers, the command stops before writing any profile.
+A finished build prints the cleanup command for use after transfer and installation.
 
 Before installing on a Mac, check System Settings > Internet Accounts for the selected accounts. macOS handling
 of an account already present on the Mac has yet to be verified.
