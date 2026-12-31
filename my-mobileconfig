@@ -811,14 +811,14 @@ def edited_items(draft: str, items: Sequence[Item]) -> set[Item]:
 class Secret:
     """A password, where it came from and, when borrowed, the label of the item it was; never printed."""
     value: str = field(repr=False)
-    source: Literal["login", "System", "typed"]
+    source: Literal["login", "System", "keychain", "typed"]
     label: str = ""
 
 
 @dataclass(frozen=True)
 class NoSecret:
-    """Why there is no password: one reason per keychain asked, with security's own status."""
-    why: tuple[str, ...]
+    """Why there is no password, with security's own status."""
+    why: str
 
 
 # security's exit status is the last byte of macOS' own error number: -25300, -128, -25308, -25293.
@@ -826,36 +826,31 @@ SECURITY_SAYS: Final = {44: "no such item", 128: "denied at macOS' dialog", 36: 
                         51: "wrong password at macOS' dialog"}
 
 
+@functools.cache
 def wifi_password(ssid: str) -> Secret | NoSecret:
-    """SSID's password from the login keychain, then the System one. It comes back on security's stdout:
-    never an argument, never logged."""
-    why: list[str] = []
-    keychains: tuple[tuple[Literal["login", "System"], list[str]], ...] = (("login", []), ("System", [SYSTEM_KEYCHAIN]))
-    for where, extra in keychains:
-        p = run([tools["security"], "find-generic-password", "-D", "AirPort network password", "-a", ssid, "-w",
-                 *extra])
-        value = p.stdout.rstrip("\n")
-        if p.returncode == 0 and value:
-            dbg(f"{ssid}: [password: {len(value)} chars, {where} keychain]")
-            return Secret(value, where)
-        said_rc = SECURITY_SAYS.get(p.returncode, "no password" if p.returncode == 0 else "not readable")
-        why.append(f"{where} keychain: {said_rc} [security rc {p.returncode}]")
-    return NoSecret(tuple(why))
+    """SSID's password from the keychains macOS searches, login then System: one lookup a run, so macOS'
+    dialog shows once for each network. It comes back on security's stdout: never an argument, never logged."""
+    p = run([tools["security"], "find-generic-password", "-D", "AirPort network password", "-a", ssid, "-w"])
+    value = p.stdout.rstrip("\n")
+    if p.returncode == 0 and value:
+        dbg(f"{ssid}: [password: {len(value)} chars, keychain]")
+        return Secret(value, "keychain")
+    said_rc = SECURITY_SAYS.get(p.returncode, "no password" if p.returncode == 0 else "not readable")
+    return NoSecret(f"keychain: {said_rc} [security rc {p.returncode}]")
 
 
 @functools.cache
-def typed_wifi_password(ssid: str, why: tuple[str, ...]) -> Secret | NoSecret:
+def typed_wifi_password(ssid: str, why: str) -> Secret | NoSecret:
     """SSID's password as the person at the terminal types it, hidden and twice, asked once a run; Return
     alone gives none. A mistyped one would show only on the device, after the install."""
     before, PHASE[0] = PHASE[0], f"asking for the password of Wi-Fi {ssid}"
     out(f"| Wi-Fi {ssid}: this Mac gives no password for it")
-    for part in why:
-        out(f"|   {part}")
+    out(f"|   {why}")
     out("| Type it: it goes into the profile and nowhere else. Return alone stops, nothing written")
     while True:
         value = hidden_line("| password (hidden) > ")
         if not value:
-            return NoSecret((*why, "none typed"))
+            return NoSecret(f"{why}, none typed")
         if hidden_line("| once more > ") == value:
             break
         out("| the two differ -- type it again")
@@ -1083,8 +1078,8 @@ def build_payloads(chosen: Sequence[Item], prefix: str, items: Sequence[KeyItem]
                    target: str = "") -> ProfileContent:
     """Collect the payloads and report their passwords. A named profile requires every selected network."""
     payloads: list[dict[str, object]] = []
-    skipped: dict[tuple[str, ...], list[str]] = {}          # why no password was read -> the networks
-    where = {"login": 0, "System": 0, "typed": 0}
+    skipped: dict[str, list[str]] = {}          # why no password was read -> the networks
+    where = {"keychain": 0, "typed": 0}
     wifis = [i for i in chosen if isinstance(i, Wifi)]
     for w in wifis:
         s = wifi_password(w.ssid)
@@ -1093,7 +1088,7 @@ def build_payloads(chosen: Sequence[Item], prefix: str, items: Sequence[KeyItem]
         if isinstance(s, NoSecret):
             if target:
                 err("033", f"[{target}]: no Wi-Fi password for {w.ssid} -- no profiles written\n"
-                           f"  {', '.join(s.why)}" + ("" if at_terminal() else "\n  at a terminal, build asks for it"))
+                           f"  {s.why}" + ("" if at_terminal() else "\n  at a terminal, build asks for it"))
             skipped.setdefault(s.why, []).append(w.ssid)
             continue
         where[s.source] += 1
@@ -1104,7 +1099,7 @@ def build_payloads(chosen: Sequence[Item], prefix: str, items: Sequence[KeyItem]
         sources = ", ".join(f"{source} {n}" for source, n in where.items() if n)
         info(f" >>> wifi: {npw} of {len(wifis)} networks" + (f" [{sources}]" if sources else ""))
     for why, ssids in skipped.items():
-        info(f"     > skipped {', '.join(ssids)} (no readable password: {', '.join(why)})")
+        info(f"     > skipped {', '.join(ssids)} (no readable password: {why})")
     password_prompt = ("the device" if target else "the phone") + " asks for it at install"
     for i in chosen:
         if isinstance(i, Mail):
@@ -1466,29 +1461,32 @@ esac
 
 # The keychain from {d}: dump-keychain [<keychain>] prints {d}/dump.login or dump.System; a password comes from
 # {d}/kc.<login|System>/<name>: <SSID> (-D ... -a <SSID>), inet:<host>:<user> (find-internet-password -s -a),
-# genp:<service> (find-generic-password -s). <name>.rc beside it: security ends with that status, no password.
+# genp:<service> (find-generic-password -s); no keychain named: login, then System. <name>.rc beside it: security ends with that status, no password.
 SECURITY: Final = """\
 #!/bin/dash
 verb=$1; shift
-kc=login; a=""; s=""
+kc=""; a=""; s=""
 while [ $# -gt 0 ]; do
   case $1 in
     -a) a=$2; shift ;;
     -s) s=$2; shift ;;
     -D|-l|-r) shift ;;
+    */login.keychain-db) kc=login ;;
     */System.keychain) kc=System ;;
   esac
   shift
 done
 echo "$verb $kc $s $a" >> "{d}/security.calls"
 case $verb in
-  dump-keychain) [ ! -f "{d}/dump.$kc" ] || cat "{d}/dump.$kc"; exit 0 ;;
+  dump-keychain) f="{d}/dump.${{kc:-login}}"; [ ! -f "$f" ] || cat "$f"; exit 0 ;;
   find-internet-password) f="inet:$s:$a" ;;
   *) f=$a; [ -z "$s" ] || f="genp:$s" ;;
 esac
-[ ! -f "{d}/kc.$kc/$f.rc" ] || exit "$(cat "{d}/kc.$kc/$f.rc")"
-[ -f "{d}/kc.$kc/$f" ] || {{ echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44; }}
-cat "{d}/kc.$kc/$f"
+for k in ${{kc:-login System}}; do
+  [ ! -f "{d}/kc.$k/$f.rc" ] || exit "$(cat "{d}/kc.$k/$f.rc")"
+  [ ! -f "{d}/kc.$k/$f" ] || {{ cat "{d}/kc.$k/$f"; exit 0; }}
+done
+echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2; exit 44
 """
 
 TEST_KEYCHAINS: Final = {"login": "/Users/test/Library/Keychains/login.keychain-db", "System": SYSTEM_KEYCHAIN}
@@ -1898,8 +1896,8 @@ def t_build_wifi(t: T) -> None:
     out1 = t.p("a.mobileconfig")
     rc, o, e = t.run("-D", "build", "wifi", "-o", out1)
     prof = t.profile(out1) if os.path.exists(out1) else {}
-    t.is_("build wifi: the networks with a password, the login keychain then System, the one without skipped",
-          (rc, ssids_in(prof) if prof else None, " >>> wifi: 3 of 4 networks [login 2, System 1]" in o,
+    t.is_("build wifi: the networks with a password, one in the System keychain too, the one without skipped",
+          (rc, ssids_in(prof) if prof else None, " >>> wifi: 3 of 4 networks [keychain 3]" in o,
            "     > skipped Train (no readable password" in o), (0, ["HomeNet", "Office", "Lab"], True, True))
     p0 = cast(dict[str, object], cast(list[object], prof["PayloadContent"])[0]) if prof else {}
     t.is_("build wifi: today's keys, the password in, the identifier <ID_PREFIX>.wifi.<SSID>",
@@ -1913,7 +1911,7 @@ def t_build_wifi(t: T) -> None:
           {"PayloadType": "Configuration", "PayloadIdentifier": "local.my-mobileconfig",
            "PayloadDisplayName": "From Test Mac", "PayloadRemovalDisallowed": False})
     t.is_("ADVERSARIAL: -D names each password's length, never a password, on stdout or stderr",
-          (any(pw in o + e for pw in ("pw-home-1", "pw-office-2", "pw-lab-3")), "[password: 9 chars, login keychain]" in e),
+          (any(pw in o + e for pw in ("pw-home-1", "pw-office-2", "pw-lab-3")), "[password: 9 chars, keychain]" in e),
           (False, True))
     t.is_("build: the file 0600, not at a terminal the rm printed",
           (os.stat(out1).st_mode & 0o777, f"     > once installed: rm {out1}" in o), (0o600, True))
@@ -2061,7 +2059,7 @@ def t_build_profiles(t: T) -> None:
     t.is_("build --profiles: the inventory has 85 Wi-Fi networks but only the selected password is requested",
           ([line for line in calls.splitlines() if line.startswith("find-generic-password")],
            calls.count("dump-keychain ")),
-          ([f"find-generic-password login  {network}"], 2))
+          ([f"find-generic-password   {network}"], 2))
     t.is_("build --profiles: separate installation identities and private output",
           ([prof["PayloadIdentifier"] for prof in profiles], len({str(prof["PayloadUUID"]) for prof in profiles}),
            [path.stat().st_mode & 0o777 for path in paths], paths[0].parent.stat().st_mode & 0o777),
@@ -2086,8 +2084,8 @@ def t_build_profiles(t: T) -> None:
     t.is_("build --profiles: a selected Wi-Fi network without a readable password stops both profiles",
           (rc, "Other network 1" in error, sorted(Path(t.p("tmp")).glob("*/*.mobileconfig"))),
           (1, True, previous))
-    t.is_("build --profiles: ... the error gives each keychain's reason with security's status, and the way out",
-          ("login keychain: no such item [security rc 44], System keychain: no such item [security rc 44]" in error,
+    t.is_("build --profiles: ... the error gives the keychain's reason with security's status, and the way out",
+          ("  keychain: no such item [security rc 44]\n" in error,
            "at a terminal, build asks for it" in error), (True, True))
     t.write("sys/plutil", '#!/bin/dash\ncase "$3" in */ipad-and-macs.mobileconfig.part) exit 1 ;; esac\n', 0o755)
     rc, _, error = t.run("build", "--profiles", source)
@@ -2115,9 +2113,11 @@ def t_build_typed(t: T) -> None:
                               for x in paths], o.count("| password (hidden) > ")), (0, [[" typed pw "]] * 2, 1))
     t.is_("... the question says what for and why; the typed password is shown nowhere",
           (f"| Wi-Fi {network}: this Mac gives no password for it" in o,
-           "|   login keychain: no such item [security rc 44]" in o,
-           "|   System keychain: denied at macOS' dialog [security rc 128]" in o, "[typed 1]" in o,
-           "typed pw" in o + e), (True, True, True, True, False))
+           "|   keychain: denied at macOS' dialog [security rc 128]" in o, "[typed 1]" in o,
+           "typed pw" in o + e), (True, True, True, False))
+    calls = [x for x in Path(t.p("security.calls")).read_text().splitlines() if x.endswith(network)]
+    t.is_("ADVERSARIAL: an item in the System keychain, its dialog denied: macOS asked once for both profiles",
+          len(calls), 1)
     rc, o, _, paths = build("pw-one\npw-two\npw-one\npw-one\n")
     t.is_("two that differ: asked again", (rc, "the two differ" in o, len(paths)), (0, True, 2))
     for what, typed in (("Return alone", "\n"), ("the end of the input", "")):

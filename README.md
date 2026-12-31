@@ -22,9 +22,9 @@ add by hand on the phone -- the aliases and the other SMTP servers. A server aut
 written as a password, and named. An iCloud contacts or calendar account is left out (the phone gets it from its
 Apple ID), and so is a calendar subscribed by URL.
 
-Build reads Wi-Fi passwords from the login keychain, then the System keychain. A single-profile build skips
-networks without readable passwords and names them, each keychain's reason beside `security`'s own exit status
-(`login keychain: no such item [security rc 44]`). For mail, CardDAV or CalDAV, the tool uses a password another
+Build reads Wi-Fi passwords from the login and the System keychain. A single-profile build skips networks
+without readable passwords and names them, the reason beside `security`'s own exit status
+(`keychain: no such item [security rc 44]`). For mail, CardDAV or CalDAV, the tool uses a password another
 program keeps for the same server and user. If it finds none, the device asks for one at install.
 
 **Profiles hold passwords in plain text.** The files are mode 0600 in the default private folder (0700).
@@ -70,6 +70,14 @@ Configuration (`--create-config` writes one; searched as every my-* tool's):
     SKIP_SSIDS="Guest-Free;eduroam"     networks never exported, ';'-separated
 
 ## Learned
+
+### 2026-12-31 08:24  #FROM:`security find-generic-password` and `dump-keychain` (macOS 26.5.1)
+
+- A saved Wi-Fi password is a generic item of kind `AirPort network password` in `/Library/Keychains/System.keychain`,
+  its account the network's name.
+- With no keychain named, both commands search the whole search list, the login and the System keychain: the same item
+  answers there and with `System.keychain` named. So one lookup is enough.
+- Reading the attributes (no `-w`) works without a dialog, for an item whose password a build did not get.
 
 ### 2026-12-19 19:41  #FROM:https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.mail.managed.yaml
 
